@@ -36,7 +36,7 @@ function setAuthCookies(res, accessToken, refreshToken) {
   const cookieOptions = {
     httpOnly: true,
     secure: isProd,
-    sameSite: 'none',
+    sameSite: isProd ? 'none' : 'lax',
     path: '/api',
   };
 
@@ -51,7 +51,8 @@ function setAuthCookies(res, accessToken, refreshToken) {
 }
 
 function clearAuthCookies(res) {
-  const clearOptions = { path: '/api', sameSite: 'none' };
+  const isProd = process.env.NODE_ENV === 'production';
+  const clearOptions = { path: '/api', secure: isProd, sameSite: isProd ? 'none' : 'lax' };
   res.clearCookie('accessToken', clearOptions);
   res.clearCookie('refreshToken', clearOptions);
 }

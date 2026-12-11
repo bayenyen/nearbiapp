@@ -1,0 +1,14 @@
+# Installed packages and build output
+node_modules/
+dist/
+
+# Secrets (the frontend's .env.production holds only a public address)
+.env
+.env.local
+*.log
+
+# Local test uploads; production media lives in Cloudinary
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+.vercel/

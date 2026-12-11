@@ -5,15 +5,19 @@ let toastId = 0;
 const uiSlice = createSlice({
   name: 'ui',
   initialState: {
-    createPostOpen: false,
+    createMode: null, // null | 'menu' | 'post' | 'story'
+    storiesVersion: 0,
     toasts: [],
   },
   reducers: {
-    openCreatePost(state) {
-      state.createPostOpen = true;
+    openCreate(state, action) {
+      state.createMode = action.payload || 'menu';
     },
-    closeCreatePost(state) {
-      state.createPostOpen = false;
+    closeCreate(state) {
+      state.createMode = null;
+    },
+    storyAdded(state) {
+      state.storiesVersion += 1;
     },
     pushToast: {
       reducer(state, action) {
@@ -29,5 +33,5 @@ const uiSlice = createSlice({
   },
 });
 
-export const { openCreatePost, closeCreatePost, pushToast, dismissToast } = uiSlice.actions;
+export const { openCreate, closeCreate, storyAdded, pushToast, dismissToast } = uiSlice.actions;
 export default uiSlice.reducer;

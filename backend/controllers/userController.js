@@ -1,14 +1,21 @@
 const User = require('../models/User');
-const Post = require('../models/Post');
 const ApiError = require('../utils/ApiError');
 const catchAsync = require('../utils/catchAsync');
 const { normalizeUploadedFile, cloudinary, usingCloudinary } = require('../utils/upload');
-const { buildFollowNotification } = require('../utils/notifications');
+const { createNotification } = require('../utils/notifications');
+const { distanceMeters, approximate, isValidPosition } = require('../utils/geo');
+const { AUTHOR_FIELDS, canViewAccount, has } = require('../utils/posts');
+const { toAuthenticatedUser } = require('./authController');
+
+const NEARBY_FRESH_MS = 24 * 60 * 60 * 1000; // positions older than this are not shown
+const ALERT_RADIUS_M = 1000;
+const ALERT_FRESH_MS = 30 * 60 * 1000;
+const ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
+const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 exports.updatePresence = catchAsync(async (req, res) => {
-  req.user.isOnline = true;
-  req.user.lastActive = new Date();
-  await req.user.save({ validateBeforeSave: false });
+  await User.updateOne({ _id: req.user._id }, { $set: { isOnline: true, lastActive: new Date() } });
   res.status(204).send();
 });
 
@@ -16,58 +23,64 @@ exports.getProfile = catchAsync(async (req, res, next) => {
   const user = await User.findOne({ username: req.params.username.toLowerCase() });
   if (!user) return next(new ApiError(404, 'User not found.'));
 
-  const isOwner = req.user && req.user._id.equals(user._id);
-  const isFollowing = req.user ? user.followers.some((f) => f.equals(req.user._id)) : false;
-  const followsYou = req.user ? user.following.some((f) => f.equals(req.user._id)) : false;
-
-  // Respect private accounts: hide posts/detail from non-followers.
-  const isPrivate = user.privacySettings.accountPrivacy === 'private';
-  const canViewFull = isOwner || isFollowing || !isPrivate;
+  const viewerId = req.user?._id;
+  const isOwner = Boolean(viewerId && viewerId.equals(user._id));
+  const profile = user.toPublicProfile();
+  if (!canViewAccount(user, req.user)) {
+    // Private account: identity and counts only.
+    delete profile.lastActive;
+    delete profile.isOnline;
+    delete profile.note;
+    delete profile.locationLabel;
+    delete profile.interests;
+  }
 
   res.status(200).json({
     success: true,
-    user: user.toPublicProfile(),
-    isFollowing,
-    followsYou,
+    user: profile,
+    isFollowing: has(user.followers, viewerId),
+    followsYou: has(user.following, viewerId),
+    requested: has(user.followRequests, viewerId),
     isOwner,
-    canViewFull,
+    canViewFull: canViewAccount(user, req.user),
   });
 });
 
 exports.updateProfile = catchAsync(async (req, res, next) => {
-  const allowedFields = [
-    'displayName',
-    'bio',
-    'gender',
-    'birthday',
-    'locationLabel',
-    'interests',
-  ];
+  const allowedFields = ['displayName', 'bio', 'gender', 'birthday', 'locationLabel', 'interests'];
   const updates = {};
   allowedFields.forEach((field) => {
     if (req.body[field] !== undefined) updates[field] = req.body[field];
   });
 
-  const user = await User.findByIdAndUpdate(req.user._id, updates, {
-    new: true,
-    runValidators: true,
-  });
+  if (req.body.username !== undefined) {
+    const username = String(req.body.username).trim().toLowerCase();
+    if (username !== req.user.username) {
+      if (!/^[a-z0-9._]{3,30}$/.test(username)) {
+        return next(new ApiError(400, 'Username must be 3-30 letters, numbers, dots or underscores.'));
+      }
+      if (await User.exists({ username })) return next(new ApiError(409, 'That username is taken.'));
+      updates.username = username;
+    }
+  }
 
-  res.status(200).json({ success: true, user: user.toPublicProfile() });
+  const user = await User.findByIdAndUpdate(req.user._id, updates, { new: true, runValidators: true });
+  res.status(200).json({ success: true, user: await toAuthenticatedUser(user) });
 });
 
-exports.updatePrivacySettings = catchAsync(async (req, res, next) => {
-  const allowed = ['accountPrivacy', 'locationSharing', 'locationVisibility', 'whoCanMessage', 'whoCanSeeStories'];
+const PRIVACY_FIELDS = ['accountPrivacy', 'locationSharing', 'locationVisibility', 'whoCanMessage', 'whoCanSeeStories'];
+
+exports.updatePrivacySettings = catchAsync(async (req, res) => {
   const updates = {};
-  allowed.forEach((field) => {
+  PRIVACY_FIELDS.forEach((field) => {
     if (req.body[field] !== undefined) updates[`privacySettings.${field}`] = req.body[field];
   });
 
-  const user = await User.findByIdAndUpdate(req.user._id, updates, { new: true });
+  const user = await User.findByIdAndUpdate(req.user._id, updates, { new: true, runValidators: true });
   res.status(200).json({ success: true, privacySettings: user.privacySettings });
 });
 
-exports.getPrivacySettings = catchAsync(async (req, res, next) => {
+exports.getPrivacySettings = catchAsync(async (req, res) => {
   const user = await User.findById(req.user._id).select('privacySettings');
   res.status(200).json({ success: true, privacySettings: user.privacySettings });
 });
@@ -81,117 +94,165 @@ exports.updateNote = catchAsync(async (req, res, next) => {
   res.status(200).json({ success: true, note: user.note });
 });
 
-exports.uploadAvatar = catchAsync(async (req, res, next) => {
-  if (!req.file) return next(new ApiError(400, 'No file uploaded.'));
+function uploadImage(field) {
+  return catchAsync(async (req, res, next) => {
+    if (!req.file) return next(new ApiError(400, 'No file uploaded.'));
+    const file = normalizeUploadedFile(req.file);
+    if (!['image', 'gif'].includes(file.type)) return next(new ApiError(400, 'Choose a photo.'));
 
-  const user = await User.findById(req.user._id);
+    const user = await User.findById(req.user._id);
+    if (usingCloudinary && user[field]?.publicId) {
+      await cloudinary.uploader.destroy(user[field].publicId).catch(() => {});
+    }
+    user[field] = { url: file.url, publicId: file.publicId };
+    await user.save({ validateBeforeSave: false });
 
-  // Clean up old avatar if using Cloudinary
-  if (usingCloudinary && user.profilePicture?.publicId) {
-    await cloudinary.uploader.destroy(user.profilePicture.publicId).catch(() => {});
-  }
+    res.status(200).json({ success: true, [field]: user[field] });
+  });
+}
 
-  const file = normalizeUploadedFile(req.file);
-  user.profilePicture = { url: file.url, publicId: file.publicId };
-  await user.save({ validateBeforeSave: false });
+exports.uploadAvatar = uploadImage('profilePicture');
+exports.uploadCoverPhoto = uploadImage('coverPhoto');
 
-  res.status(200).json({ success: true, profilePicture: user.profilePicture });
-});
-
-exports.uploadCoverPhoto = catchAsync(async (req, res, next) => {
-  if (!req.file) return next(new ApiError(400, 'No file uploaded.'));
-
-  const user = await User.findById(req.user._id);
-  if (usingCloudinary && user.coverPhoto?.publicId) {
-    await cloudinary.uploader.destroy(user.coverPhoto.publicId).catch(() => {});
-  }
-
-  const file = normalizeUploadedFile(req.file);
-  user.coverPhoto = { url: file.url, publicId: file.publicId };
-  await user.save({ validateBeforeSave: false });
-
-  res.status(200).json({ success: true, coverPhoto: user.coverPhoto });
-});
+// ---------------- FOLLOW ----------------
+async function addFollower(follower, target) {
+  await Promise.all([
+    User.updateOne({ _id: target._id }, { $addToSet: { followers: follower._id }, $pull: { followRequests: follower._id } }),
+    User.updateOne({ _id: follower._id }, { $addToSet: { following: target._id } }),
+  ]);
+}
 
 exports.followUser = catchAsync(async (req, res, next) => {
   const targetId = req.params.userId;
-  if (targetId === String(req.user._id)) {
-    return next(new ApiError(400, 'You cannot follow yourself.'));
+  if (targetId === String(req.user._id)) return next(new ApiError(400, 'You cannot follow yourself.'));
+
+  const target = await User.findById(targetId);
+  if (!target) return next(new ApiError(404, 'User not found.'));
+  if (has(target.followers, req.user._id)) return next(new ApiError(409, 'Already following this user.'));
+
+  if (target.privacySettings.accountPrivacy === 'private') {
+    if (!has(target.followRequests, req.user._id)) {
+      await User.updateOne({ _id: target._id }, { $addToSet: { followRequests: req.user._id } });
+      await createNotification({
+        type: 'follow_request', actor: req.user, recipient: target,
+        message: `${req.user.username} requested to follow you.`,
+      });
+    }
+    return res.status(200).json({ success: true, requested: true, message: 'Follow request sent.' });
   }
 
-  const target = await User.findById(targetId);
-  if (!target) return next(new ApiError(404, 'User not found.'));
+  await addFollower(req.user, target);
+  await createNotification({
+    type: 'follow', actor: req.user, recipient: target,
+    message: `${req.user.username} followed you.`,
+  });
 
-  const alreadyFollowing = target.followers.some((f) => f.equals(req.user._id));
-  if (alreadyFollowing) return next(new ApiError(409, 'Already following this user.'));
-
-  target.followers.push(req.user._id);
-  target.followersCount = target.followers.length;
-  req.user.following.push(target._id);
-  req.user.followingCount = req.user.following.length;
-
-  await target.save({ validateBeforeSave: false });
-  await req.user.save({ validateBeforeSave: false });
-
-  const notification = buildFollowNotification(req.user, target);
-  await User.findByIdAndUpdate(target._id, { $push: { notifications: notification } });
-
-  res.status(200).json({ success: true, message: `You are now following ${target.username}.` });
+  res.status(200).json({ success: true, requested: false, message: `You are now following ${target.username}.` });
 });
 
+// Also cancels a pending follow request.
 exports.unfollowUser = catchAsync(async (req, res, next) => {
-  const targetId = req.params.userId;
-  const target = await User.findById(targetId);
+  const target = await User.findById(req.params.userId);
   if (!target) return next(new ApiError(404, 'User not found.'));
 
-  target.followers = target.followers.filter((f) => !f.equals(req.user._id));
-  target.followersCount = target.followers.length;
-  req.user.following = req.user.following.filter((f) => !f.equals(target._id));
-  req.user.followingCount = req.user.following.length;
-
-  await target.save({ validateBeforeSave: false });
-  await req.user.save({ validateBeforeSave: false });
+  await Promise.all([
+    User.updateOne({ _id: target._id }, { $pull: { followers: req.user._id, followRequests: req.user._id } }),
+    User.updateOne({ _id: req.user._id }, { $pull: { following: target._id } }),
+  ]);
 
   res.status(200).json({ success: true, message: `Unfollowed ${target.username}.` });
 });
 
-exports.getFollowers = catchAsync(async (req, res, next) => {
-  const user = await User.findOne({ username: req.params.username.toLowerCase() }).populate(
-    'followers',
-    'username displayName profilePicture isVerified'
-  );
-  if (!user) return next(new ApiError(404, 'User not found.'));
-  res.status(200).json({ success: true, followers: user.followers });
+exports.removeFollower = catchAsync(async (req, res) => {
+  await Promise.all([
+    User.updateOne({ _id: req.user._id }, { $pull: { followers: req.params.userId } }),
+    User.updateOne({ _id: req.params.userId }, { $pull: { following: req.user._id } }),
+  ]);
+  res.status(200).json({ success: true });
 });
 
-exports.getFollowing = catchAsync(async (req, res, next) => {
-  const user = await User.findOne({ username: req.params.username.toLowerCase() }).populate(
-    'following',
-    'username displayName profilePicture isVerified'
-  );
-  if (!user) return next(new ApiError(404, 'User not found.'));
-  res.status(200).json({ success: true, following: user.following });
+exports.getFollowRequests = catchAsync(async (req, res) => {
+  const user = await User.findById(req.user._id).populate('followRequests', AUTHOR_FIELDS);
+  res.status(200).json({ success: true, users: user.followRequests });
 });
 
-exports.searchUsers = catchAsync(async (req, res, next) => {
-  const { q } = req.query;
-  if (!q || q.trim().length < 1) {
-    return res.status(200).json({ success: true, users: [] });
-  }
+exports.acceptFollowRequest = catchAsync(async (req, res, next) => {
+  if (!has(req.user.followRequests, req.params.userId)) return next(new ApiError(404, 'No such follow request.'));
+  const follower = await User.findById(req.params.userId);
+  if (!follower) return next(new ApiError(404, 'User not found.'));
+
+  await addFollower(follower, req.user);
+  await createNotification({
+    type: 'follow_accept', actor: req.user, recipient: follower,
+    message: `${req.user.username} accepted your follow request.`,
+  });
+  res.status(200).json({ success: true });
+});
+
+exports.declineFollowRequest = catchAsync(async (req, res) => {
+  await User.updateOne({ _id: req.user._id }, { $pull: { followRequests: req.params.userId } });
+  res.status(200).json({ success: true });
+});
+
+function connectionList(field) {
+  return catchAsync(async (req, res, next) => {
+    const user = await User.findOne({ username: req.params.username.toLowerCase() });
+    if (!user) return next(new ApiError(404, 'User not found.'));
+    if (!canViewAccount(user, req.user)) return next(new ApiError(403, 'This account is private.'));
+
+    await user.populate(field, AUTHOR_FIELDS);
+    const users = user[field].map((item) => ({
+      ...item.toObject(),
+      isFollowing: has(req.user.following, item._id),
+    }));
+    res.status(200).json({ success: true, [field]: users });
+  });
+}
+
+exports.getFollowers = connectionList('followers');
+exports.getFollowing = connectionList('following');
+
+exports.searchUsers = catchAsync(async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 50);
+  if (!q) return res.status(200).json({ success: true, users: [] });
+
+  const pattern = escapeRegex(q);
   const users = await User.find({
+    isBanned: { $ne: true },
     $or: [
-      { username: { $regex: q, $options: 'i' } },
-      { displayName: { $regex: q, $options: 'i' } },
+      { username: { $regex: pattern, $options: 'i' } },
+      { displayName: { $regex: pattern, $options: 'i' } },
     ],
   })
     .limit(20)
-    .select('username displayName profilePicture isVerified followersCount');
+    .select(`${AUTHOR_FIELDS} followersCount`);
 
   res.status(200).json({ success: true, users });
 });
 
+exports.getSuggestions = catchAsync(async (req, res) => {
+  const following = req.user.following || [];
+  const users = await User.aggregate([
+    { $match: { _id: { $nin: [...following, req.user._id] }, isBanned: { $ne: true } } },
+    {
+      $addFields: {
+        mutual: { $size: { $setIntersection: [{ $ifNull: ['$followers', []] }, following] } },
+        popularity: { $size: { $ifNull: ['$followers', []] } },
+      },
+    },
+    { $sort: { mutual: -1, popularity: -1, createdAt: -1 } },
+    { $limit: 12 },
+    { $project: { username: 1, displayName: 1, profilePicture: 1, isVerified: 1, mutual: 1, followRequests: 1 } },
+  ]);
+
+  res.status(200).json({
+    success: true,
+    users: users.map(({ followRequests, ...user }) => ({ ...user, requested: has(followRequests, req.user._id) })),
+  });
+});
+
 exports.getMentionSuggestions = catchAsync(async (req, res) => {
-  const query = (req.query.q || '').trim();
+  const query = escapeRegex(String(req.query.q || '').trim().slice(0, 30));
   const users = await User.find({
     _id: { $in: req.user.following || [] },
     ...(query ? {
@@ -203,60 +264,135 @@ exports.getMentionSuggestions = catchAsync(async (req, res) => {
   })
     .sort({ username: 1 })
     .limit(8)
-    .select('username displayName profilePicture isVerified');
+    .select(AUTHOR_FIELDS);
 
   res.status(200).json({ success: true, users });
 });
 
 // ---------------- LOCATION ----------------
+const isSharing = (user) =>
+  user.privacySettings?.locationSharing !== 'hidden' && user.privacySettings?.locationVisibility !== 'nobody';
+
+// Does `owner` let `viewer` see where they are?
+function sharesWith(owner, viewer) {
+  if (!isSharing(owner)) return false;
+  const visibility = owner.privacySettings.locationVisibility;
+  if (visibility === 'everyone') return true;
+  const viewerFollows = has(owner.followers, viewer._id);
+  if (visibility === 'followers') return viewerFollows;
+  if (visibility === 'friends') return viewerFollows && has(owner.following, viewer._id);
+  return false;
+}
+
+const displayPosition = (user) =>
+  user.privacySettings.locationSharing === 'approximate'
+    ? approximate(user.location.coordinates)
+    : user.location.coordinates;
+
+const blockedBetween = (a, b) =>
+  (a.messageConnections || []).some((c) => c.blocked && String(c.user) === String(b._id))
+  || (b.messageConnections || []).some((c) => c.blocked && String(c.user) === String(a._id));
+
+async function findAround(user, coordinates, maxMeters, freshMs) {
+  return User.find({
+    _id: { $ne: user._id },
+    isBanned: { $ne: true },
+    'privacySettings.locationSharing': { $ne: 'hidden' },
+    'privacySettings.locationVisibility': { $ne: 'nobody' },
+    'location.updatedAt': { $gte: new Date(Date.now() - freshMs) },
+    location: { $near: { $geometry: { type: 'Point', coordinates }, $maxDistance: maxMeters } },
+  }).limit(200);
+}
+
+// Tell people who are close (and who can see this user) that they're around.
+async function alertNearby(mover) {
+  if (!isSharing(mover)) return;
+  const neighbours = await findAround(mover, mover.location.coordinates, ALERT_RADIUS_M + 1500, ALERT_FRESH_MS);
+  const here = displayPosition(mover);
+  const since = new Date(Date.now() - ALERT_COOLDOWN_MS);
+
+  for (const other of neighbours) {
+    if (!sharesWith(mover, other) || blockedBetween(mover, other)) continue;
+    if (distanceMeters(here, other.location.coordinates) > ALERT_RADIUS_M) continue;
+
+    const claimed = await User.updateOne(
+      { _id: other._id, nearbyAlerts: { $not: { $elemMatch: { user: mover._id, at: { $gt: since } } } } },
+      { $push: { nearbyAlerts: { $each: [{ user: mover._id, at: new Date() }], $slice: -50 } } }
+    );
+    if (claimed.modifiedCount) {
+      await createNotification({
+        type: 'nearby', actor: mover, recipient: other,
+        message: `${mover.username} is nearby.`,
+      });
+    }
+  }
+}
+
 exports.updateLocation = catchAsync(async (req, res, next) => {
-  const { longitude, latitude } = req.body;
-  if (typeof longitude !== 'number' || typeof latitude !== 'number') {
-    return next(new ApiError(400, 'longitude and latitude (numbers) are required.'));
+  const { longitude, latitude, accuracy } = req.body;
+  if (!isValidPosition(longitude, latitude)) {
+    return next(new ApiError(400, 'A valid longitude and latitude are required.'));
   }
 
   const user = await User.findByIdAndUpdate(
     req.user._id,
     {
-      location: { type: 'Point', coordinates: [longitude, latitude], updatedAt: new Date() },
+      location: {
+        type: 'Point',
+        coordinates: [longitude, latitude],
+        accuracy: Number.isFinite(accuracy) ? Math.round(accuracy) : null,
+        updatedAt: new Date(),
+      },
     },
     { new: true }
   );
+
+  // A very rough fix (IP-based) would announce people who aren't really close.
+  if (!Number.isFinite(accuracy) || accuracy <= ALERT_RADIUS_M) {
+    alertNearby(user).catch((err) => console.warn('Nearby alert failed:', err.message));
+  }
 
   res.status(200).json({ success: true, location: user.location });
 });
 
 exports.getNearbyUsers = catchAsync(async (req, res, next) => {
-  const radiusKm = Math.min(Number(req.query.radiusKm) || 5, 200);
+  const radiusKm = Math.min(Math.max(Number(req.query.radiusKm) || 5, 0.5), 200);
   const user = req.user;
 
-  if (!user.location || (user.location.coordinates[0] === 0 && user.location.coordinates[1] === 0)) {
+  if (!isValidPosition(...(user.location?.coordinates || []))) {
     return next(new ApiError(400, 'Your location is not set yet.'));
   }
+  const origin = user.location.coordinates;
 
-  const nearbyCandidates = await User.find({
-    _id: { $ne: user._id },
-    'privacySettings.locationSharing': { $ne: 'hidden' },
-    'privacySettings.locationVisibility': { $ne: 'nobody' },
-    location: {
-      $near: {
-        $geometry: { type: 'Point', coordinates: user.location.coordinates },
-        $maxDistance: radiusKm * 1000,
-      },
-    },
-  })
-    .limit(50)
-    .select('username displayName profilePicture location locationLabel isVerified isOnline privacySettings followers following');
+  // Search a little wider: approximate positions are snapped before filtering.
+  const candidates = await findAround(user, origin, radiusKm * 1000 + 1500, NEARBY_FRESH_MS);
 
-  // Enforce each account's audience choice after the geographic query.
-  const nearby = nearbyCandidates.filter((candidate) => {
-    const visibility = candidate.privacySettings.locationVisibility;
-    if (visibility === 'everyone') return true;
-    const viewerFollowsCandidate = candidate.followers.some((id) => id.equals(user._id));
-    if (visibility === 'followers') return viewerFollowsCandidate;
-    if (visibility === 'friends') return viewerFollowsCandidate && candidate.following.some((id) => id.equals(user._id));
-    return false;
-  }).map((candidate) => candidate.toObject());
+  const users = candidates
+    .filter((candidate) => sharesWith(candidate, user) && !blockedBetween(user, candidate))
+    .map((candidate) => {
+      const coordinates = displayPosition(candidate);
+      const isApproximate = candidate.privacySettings.locationSharing === 'approximate';
+      return {
+        _id: candidate._id,
+        username: candidate.username,
+        displayName: candidate.displayName,
+        profilePicture: candidate.profilePicture,
+        isVerified: candidate.isVerified,
+        isOnline: candidate.toPublicProfile().isOnline,
+        locationLabel: candidate.locationLabel,
+        isFollowing: has(user.following, candidate._id),
+        approximate: isApproximate,
+        distanceMeters: Math.round(distanceMeters(origin, coordinates)),
+        location: {
+          coordinates,
+          accuracy: isApproximate ? null : candidate.location.accuracy,
+          updatedAt: candidate.location.updatedAt,
+        },
+      };
+    })
+    .filter((candidate) => candidate.distanceMeters <= radiusKm * 1000)
+    .sort((a, b) => a.distanceMeters - b.distanceMeters)
+    .slice(0, 100);
 
-  res.status(200).json({ success: true, users: nearby });
+  res.status(200).json({ success: true, users });
 });

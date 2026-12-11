@@ -1,32 +1,35 @@
-import React from 'react';
+import React, { useState } from 'react';
 
 const SIZES = {
-  xs: 'w-6 h-6',
-  sm: 'w-8 h-8',
-  md: 'w-11 h-11',
-  lg: 'w-16 h-16',
-  xl: 'w-24 h-24',
+  xs: 'h-6 w-6 text-[10px]',
+  sm: 'h-8 w-8 text-xs',
+  md: 'h-11 w-11 text-sm',
+  lg: 'h-16 w-16 text-lg',
+  xl: 'h-20 w-20 text-2xl sm:h-36 sm:w-36 sm:text-4xl',
 };
 
-export default function Avatar({ src, alt = '', size = 'md', online = false, ring = false, className = '' }) {
-  const dim = SIZES[size] || SIZES.md;
+// ring: 'story' (unseen, gradient) | 'seen' (grey) | undefined
+export default function Avatar({ src, alt = '', size = 'md', online = false, ring, className = '' }) {
+  const [broken, setBroken] = useState(null);
+  const showImage = src && broken !== src;
+  const inner = (
+    <div className={`flex h-full w-full items-center justify-center overflow-hidden rounded-full bg-ink-line ${ring ? 'border-2 border-ink' : ''}`}>
+      {showImage ? (
+        <img src={src} alt={alt} referrerPolicy="no-referrer" onError={() => setBroken(src)} className="h-full w-full object-cover" />
+      ) : (
+        <span className="font-bold text-slate-faint">{alt?.[0]?.toUpperCase() || '?'}</span>
+      )}
+    </div>
+  );
 
   return (
-    <div className={`relative shrink-0 ${dim} ${className}`}>
-      <div
-        className={`w-full h-full rounded-full overflow-hidden bg-ink-line flex items-center justify-center ${
-          ring ? 'ring-2 ring-coral ring-offset-2 ring-offset-ink' : ''
-        }`}
-      >
-        {src ? (
-          <img src={src} alt={alt} className="w-full h-full object-cover" />
-        ) : (
-          <span className="font-display text-slate-faint text-sm">{alt?.[0]?.toUpperCase() || '?'}</span>
-        )}
-      </div>
-      {online && (
-        <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-teal-bright border-2 border-ink animate-presence" />
+    <div className={`relative shrink-0 ${SIZES[size] || SIZES.md} ${className}`}>
+      {ring ? (
+        <div className={`h-full w-full rounded-full p-[2px] ${ring === 'story' ? 'bg-brand' : 'bg-ink-line'}`}>{inner}</div>
+      ) : (
+        inner
       )}
+      {online && <span className="absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-ink bg-emerald-500" aria-label="Online" />}
     </div>
   );
 }

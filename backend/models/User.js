@@ -25,6 +25,7 @@ const locationSchema = new mongoose.Schema(
   {
     type: { type: String, enum: ['Point'], default: 'Point' },
     coordinates: { type: [Number], default: [0, 0] }, // [lng, lat]
+    accuracy: { type: Number, default: null }, // metres, as reported by the device
     updatedAt: { type: Date, default: Date.now },
   },
   { _id: false }
@@ -68,7 +69,9 @@ const userSchema = new mongoose.Schema(
     gender: { type: String, enum: ['male', 'female', 'other', 'prefer_not_to_say'], default: 'prefer_not_to_say' },
     birthday: { type: Date },
     nationality: { type: String, trim: true, maxlength: 60, default: '' },
-    recoveryPetHash: { type: String, select: false },
+    // Linked Google account, used to verify sign-up and password recovery.
+    googleId: { type: String, select: false },
+    googleEmail: { type: String, lowercase: true, trim: true, select: false },
     note: {
       text: { type: String, trim: true, maxlength: 60, default: '' },
       expiresAt: { type: Date, default: null },
@@ -82,6 +85,12 @@ const userSchema = new mongoose.Schema(
       },
     ],
     location: locationSchema,
+    nearbyAlerts: { type: [{ _id: false, user: mongoose.Schema.Types.ObjectId, at: Date }], select: false },
+    followRequests: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    pushSubscriptions: {
+      type: [{ _id: false, endpoint: String, keys: { p256dh: String, auth: String } }],
+      select: false,
+    },
     locationLabel: { type: String, default: '' }, // human-readable, e.g. "Ormoc City, PH"
     interests: [{ type: String, trim: true }],
 
@@ -138,6 +147,7 @@ const userSchema = new mongoose.Schema(
 );
 
 userSchema.index({ location: '2dsphere' });
+userSchema.index({ googleId: 1 }, { unique: true, sparse: true });
 userSchema.index({ username: 'text', displayName: 'text' });
 
 // ---------- Hooks ----------
@@ -189,6 +199,7 @@ userSchema.methods.toPublicProfile = function () {
     profilePicture: this.profilePicture,
     coverPhoto: this.coverPhoto,
     bio: this.bio,
+    isPrivate: this.privacySettings?.accountPrivacy === 'private',
     isVerified: this.isVerified,
     isEmailVerified: this.isEmailVerified,
     followersCount: this.followers?.length ?? this.followersCount ?? 0,

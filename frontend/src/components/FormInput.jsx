@@ -1,18 +1,33 @@
-import React from 'react';
+import React, { useId, useState } from 'react';
+import { Eye, EyeOff } from 'lucide-react';
 
-export default function FormInput({ label, error, trailing, ...props }) {
-  const inputClassName = `w-full bg-ink-soft border rounded-xl px-4 py-2.5 text-[15px] outline-none placeholder-slate-mute transition-colors ${
-    error ? 'border-coral' : 'border-ink-line focus:border-teal-bright'
-  } ${trailing ? 'pr-12' : ''}`;
+export default function FormInput({ label, error, hint, type = 'text', className = '', ...props }) {
+  const id = useId();
+  const [reveal, setReveal] = useState(false);
+  const isPassword = type === 'password';
 
   return (
-    <div className="mb-4">
-      {label && <label className="block text-sm font-medium text-slate-faint mb-1.5">{label}</label>}
+    <div>
+      {label && <label htmlFor={id} className="mb-1.5 block text-xs font-semibold text-slate-faint">{label}</label>}
       <div className="relative">
-        <input {...props} className={`${inputClassName} ${props.className ?? ''}`} />
-        {trailing && <div className="absolute inset-y-0 right-3 flex items-center">{trailing}</div>}
+        <input
+          id={id}
+          {...props}
+          type={isPassword && reveal ? 'text' : type}
+          className={`field ${isPassword ? 'pr-12' : ''} ${error ? '!border-coral' : ''} ${className}`}
+        />
+        {isPassword && (
+          <button
+            type="button"
+            onClick={() => setReveal((v) => !v)}
+            className="absolute inset-y-0 right-0 flex w-12 items-center justify-center text-slate-faint hover:text-paper"
+            aria-label={reveal ? 'Hide password' : 'Show password'}
+          >
+            {reveal ? <EyeOff size={18} /> : <Eye size={18} />}
+          </button>
+        )}
       </div>
-      {error && <p className="text-coral text-xs mt-1">{error}</p>}
+      {error ? <p className="mt-1 text-xs text-coral">{error}</p> : hint && <p className="mt-1 text-xs text-slate-mute">{hint}</p>}
     </div>
   );
 }

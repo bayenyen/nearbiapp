@@ -1,52 +1,45 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
+import { CircleAlert, CircleCheck } from 'lucide-react';
 import { dismissToast } from '../features/ui/uiSlice';
 import { postsApi } from '../api/resources';
 import { restorePost } from '../features/posts/postsSlice';
 
-const TONE_STYLES = {
-  default: 'bg-ink-soft border-ink-line text-paper',
-  error: 'bg-ink-soft border-coral text-paper',
-  success: 'bg-ink-soft border-teal-bright text-paper',
-};
-
 export default function ToastStack() {
   const toasts = useSelector((s) => s.ui.toasts);
-  const dispatch = useDispatch();
 
   return (
-    <div className="fixed bottom-20 md:bottom-6 right-4 z-50 flex flex-col gap-2 w-[calc(100%-2rem)] max-w-sm">
-      {toasts.map((t) => (
-        <ToastItem key={t.id} toast={t} onDismiss={() => dispatch(dismissToast(t.id))} />
-      ))}
+    <div className="pointer-events-none fixed inset-x-0 bottom-[calc(var(--mobile-nav-height)+0.75rem)] z-[1300] flex flex-col items-center gap-2 px-4 md:bottom-6" aria-live="polite">
+      {toasts.map((toast) => <ToastItem key={toast.id} toast={toast} />)}
     </div>
   );
 }
 
-function ToastItem({ toast, onDismiss }) {
+function ToastItem({ toast }) {
   const dispatch = useDispatch();
+  const dismiss = useRef(() => dispatch(dismissToast(toast.id))).current;
+
   useEffect(() => {
-    const timer = setTimeout(onDismiss, toast.action ? 3000 : 3500);
+    const timer = setTimeout(dismiss, toast.action ? 5000 : 3200);
     return () => clearTimeout(timer);
-  }, [onDismiss]);
+  }, [dismiss, toast.action]);
 
   const handleUndo = async () => {
     try {
       if (toast.action.type === 'notInterested') await postsApi.interested(toast.action.post._id);
       if (toast.action.type === 'hide') await postsApi.unhidePost(toast.action.post._id);
       dispatch(restorePost(toast.action.post));
-      onDismiss();
-    } catch {
-      onDismiss();
+    } finally {
+      dismiss();
     }
   };
 
+  const Icon = toast.tone === 'error' ? CircleAlert : CircleCheck;
   return (
-    <div
-      className={`px-4 py-3 rounded-xl border text-sm font-medium shadow-lg ${TONE_STYLES[toast.tone] || TONE_STYLES.default}`}
-    >
-      <span>{toast.message}</span>
-      {toast.action && <button onClick={handleUndo} className="ml-4 font-semibold text-coral hover:text-paper">Undo</button>}
+    <div className="pointer-events-auto flex w-full max-w-sm animate-sheet items-center gap-2.5 rounded-xl bg-neutral-900 px-4 py-3 text-sm font-medium text-white shadow-xl ring-1 ring-white/10">
+      <Icon size={18} className={toast.tone === 'error' ? 'text-rose-400' : 'text-emerald-400'} />
+      <span className="min-w-0 flex-1">{toast.message}</span>
+      {toast.action && <button type="button" onClick={handleUndo} className="font-bold text-sky-400">Undo</button>}
     </div>
   );
 }

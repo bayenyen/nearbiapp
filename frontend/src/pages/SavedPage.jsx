@@ -1,32 +1,43 @@
 import React, { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { useSelector } from 'react-redux';
+import { Archive, Bookmark } from 'lucide-react';
+import PostGrid from '../components/PostGrid';
+import { EmptyState, PageHeader, PageLoader } from '../components/ui';
 import { postsApi } from '../api/resources';
-import PostCard from '../components/PostCard';
 
 export default function SavedPage() {
-  const [posts, setPosts] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [params, setParams] = useSearchParams();
+  const me = useSelector((s) => s.auth.user);
+  const archive = params.get('tab') === 'archive';
+  const [posts, setPosts] = useState(null);
 
   useEffect(() => {
-    postsApi
-      .getSaved()
-      .then(({ data }) => setPosts(data.posts))
-      .finally(() => setLoading(false));
-  }, []);
+    let active = true;
+    setPosts(null);
+    (archive ? postsApi.getArchived() : postsApi.getSaved())
+      .then(({ data }) => active && setPosts(data.posts))
+      .catch(() => active && setPosts([]));
+    return () => { active = false; };
+  }, [archive]);
 
   return (
-    <div className="max-w-xl mx-auto">
-      <header className="sticky top-0 z-10 border-b border-ink-line bg-ink/95 px-4 py-4 backdrop-blur md:px-0">
-        <h1 className="font-display text-xl">Saved</h1>
-      </header>
-
-      {loading ? (
-        <p className="text-slate-mute text-sm px-4">Loading...</p>
-      ) : posts.length === 0 ? (
-        <p className="text-slate-faint text-sm px-4 py-10 text-center">
-          Posts you save will show up here.
-        </p>
-      ) : (
-        posts.map((post) => <PostCard key={post._id} post={post} />)
+    <div className="mx-auto max-w-3xl">
+      <PageHeader title={archive ? 'Archive' : 'Saved'} back={`/profile/${me?.username}`} />
+      <div className="flex border-b border-ink-line">
+        {[['saved', Bookmark, 'Saved'], ['archive', Archive, 'Archive']].map(([value, Icon, label]) => {
+          const active = archive === (value === 'archive');
+          return (
+            <button key={value} type="button" onClick={() => setParams({ tab: value }, { replace: true })} className={`flex flex-1 items-center justify-center gap-2 border-b-2 py-3 text-sm font-semibold ${active ? 'border-paper' : 'border-transparent text-slate-mute'}`}>
+              <Icon size={17} />{label}
+            </button>
+          );
+        })}
+      </div>
+      {posts === null ? <PageLoader /> : posts.length ? <PostGrid posts={posts} /> : (
+        <EmptyState icon={archive ? Archive : Bookmark} title={archive ? 'Nothing archived' : 'Nothing saved yet'}>
+          {archive ? 'Posts you archive are only visible to you, here.' : 'Tap the bookmark on a post to keep it here.'}
+        </EmptyState>
       )}
     </div>
   );

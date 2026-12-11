@@ -10,11 +10,17 @@ const router = express.Router();
 
 router.use(protect); // every post route requires auth in this scaffold
 
+const textRule = [body('text').trim().isLength({ min: 1, max: 500 }).withMessage('Write up to 500 characters')];
+
 router.get('/feed', postController.getFeed);
+router.get('/reels', postController.getReels);
 router.get('/trending', postController.getTrending);
 router.get('/saved', postController.getSavedPosts);
+router.get('/archived', postController.getArchivedPosts);
+router.get('/tag/:tag', postController.getByTag);
 router.get('/user/:username', postController.getUserPosts);
 router.get('/user/:username/reposts', postController.getUserReposts);
+router.get('/user/:username/tagged', postController.getTaggedPosts);
 
 router.post('/', uploadLimiter, upload.array('media', 12), postController.createPost);
 
@@ -24,6 +30,7 @@ router.delete('/:postId', postController.deletePost);
 router.patch('/:postId/archive', postController.archivePost);
 router.patch('/:postId/pin', postController.pinPost);
 
+router.get('/:postId/likes', postController.getLikes);
 router.post('/:postId/like', postController.toggleLike);
 router.post('/:postId/save', postController.toggleSave);
 router.post('/:postId/share', postController.sharePost);
@@ -32,18 +39,12 @@ router.post('/:postId/unhide', postController.unhidePost);
 router.post('/:postId/not-interested', postController.notInterested);
 router.post('/:postId/interested', postController.interested);
 
-router.post(
-  '/:postId/comments',
-  [body('text').trim().notEmpty().withMessage('Comment text is required')],
-  validate,
-  postController.addComment
-);
-router.post(
-  '/:postId/comments/:commentId/replies',
-  [body('text').trim().notEmpty().withMessage('Reply text is required')],
-  validate,
-  postController.addReply
-);
+router.post('/:postId/comments', textRule, validate, postController.addComment);
+router.post('/:postId/comments/:commentId/replies', textRule, validate, postController.addReply);
+router.post('/:postId/comments/:commentId/like', postController.toggleCommentLike);
+router.post('/:postId/comments/:commentId/replies/:replyId/like', postController.toggleCommentLike);
+router.delete('/:postId/comments/:commentId', postController.deleteComment);
+router.delete('/:postId/comments/:commentId/replies/:replyId', postController.deleteComment);
 
 router.post(
   '/:postId/report',

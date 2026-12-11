@@ -1,208 +1,245 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
-import { X, Image as ImageIcon } from 'lucide-react';
-import { closeCreatePost } from '../features/ui/uiSlice';
-import { postCreated } from '../features/posts/postsSlice';
-import { pushToast } from '../features/ui/uiSlice';
-import { postsApi } from '../api/resources';
-import { usersApi } from '../api/resources';
+import { CircleFadingPlus, Grid3x3, ImagePlus, X } from 'lucide-react';
 import Avatar from './Avatar';
+import { Modal, Switch } from './ui';
+import { closeCreate, openCreate, pushToast, storyAdded } from '../features/ui/uiSlice';
+import { postCreated } from '../features/posts/postsSlice';
+import { postsApi, storiesApi, usersApi } from '../api/resources';
+import { confirmAction } from '../utils/confirm';
+import { errorMessage } from '../utils/format';
 
-const MAX_MEDIA_FILES = 12;
+const MAX_FILES = 12;
+const FILTERS = [
+  ['Normal', 'none'],
+  ['Bright', 'brightness(1.12) saturate(1.1)'],
+  ['Warm', 'sepia(0.28) saturate(1.35)'],
+  ['Cool', 'hue-rotate(12deg) saturate(1.1) brightness(1.04)'],
+  ['Vivid', 'contrast(1.15) saturate(1.45)'],
+  ['Fade', 'contrast(0.86) brightness(1.1) saturate(0.85)'],
+  ['Mono', 'grayscale(1) contrast(1.1)'],
+];
+// Safari below 18 can't draw filters, so the picker is hidden there.
+const canFilter = typeof CanvasRenderingContext2D !== 'undefined' && 'filter' in CanvasRenderingContext2D.prototype;
 
-export default function CreatePostModal() {
-  const isOpen = useSelector((s) => s.ui.createPostOpen);
-  const dispatch = useDispatch();
-  const [caption, setCaption] = useState('');
-  const [files, setFiles] = useState([]);
+async function applyFilter(file, filter) {
+  if (filter === 'none' || !file.type.startsWith('image/') || file.type === 'image/gif') return file;
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(bitmap.width * scale);
+  canvas.height = Math.round(bitmap.height * scale);
+  const context = canvas.getContext('2d');
+  context.filter = filter;
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.92));
+  return blob ? new File([blob], file.name.replace(/\.\w+$/, '.jpg'), { type: 'image/jpeg' }) : file;
+}
+
+function usePreviews(files) {
   const [previews, setPreviews] = useState([]);
-  const [submitting, setSubmitting] = useState(false);
+  useEffect(() => {
+    const next = files.map((file) => ({ url: URL.createObjectURL(file), video: file.type.startsWith('video/') }));
+    setPreviews(next);
+    return () => next.forEach((p) => URL.revokeObjectURL(p.url));
+  }, [files]);
+  return previews;
+}
+
+export default function CreateModal() {
+  const mode = useSelector((s) => s.ui.createMode);
+  const dispatch = useDispatch();
+  if (!mode) return null;
+  const close = () => dispatch(closeCreate());
+
+  if (mode === 'menu') {
+    return (
+      <Modal title="Create" onClose={close} className="sm:max-w-xs">
+        <div className="safe-bottom p-2">
+          {[['post', Grid3x3, 'Post or reel'], ['story', CircleFadingPlus, 'Story']].map(([value, Icon, label]) => (
+            <button key={value} type="button" onClick={() => dispatch(openCreate(value))} className="flex w-full items-center gap-4 rounded-xl px-4 py-4 text-sm font-semibold hover:bg-ink-soft">
+              <Icon size={22} /> {label}
+            </button>
+          ))}
+        </div>
+      </Modal>
+    );
+  }
+  return <Composer key={mode} story={mode === 'story'} onDone={close} />;
+}
+
+function Composer({ story, onDone }) {
+  const dispatch = useDispatch();
+  const navigate = useNavigate();
+  const me = useSelector((s) => s.auth.user);
+  const [files, setFiles] = useState([]);
+  const [text, setText] = useState('');
+  const [filter, setFilter] = useState('none');
+  const [asReel, setAsReel] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [mention, setMention] = useState(null);
-  const [mentionUsers, setMentionUsers] = useState([]);
-  const textareaRef = useRef(null);
+  const [suggestions, setSuggestions] = useState([]);
+  const textarea = useRef(null);
+  const previews = usePreviews(files);
+  const limit = story ? 1 : MAX_FILES;
+  const hasVideo = previews.some((p) => p.video);
+  const hasImage = previews.some((p) => !p.video);
 
   useEffect(() => {
-    if (!isOpen || !mention) {
-      setMentionUsers([]);
-      return undefined;
-    }
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
+    if (!mention) return setSuggestions([]);
+    const timer = setTimeout(() => {
       usersApi.getMentionSuggestions(mention.query)
-        .then(({ data }) => !cancelled && setMentionUsers(data.users || []))
-        .catch(() => !cancelled && setMentionUsers([]));
-    }, 120);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [isOpen, mention]);
+        .then(({ data }) => setSuggestions(data.users || []))
+        .catch(() => setSuggestions([]));
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [mention]);
 
-  if (!isOpen) return null;
-
-  const handleFiles = (event) => {
-    const selected = Array.from(event.target.files || []);
-    if (!selected.length) return;
-
-    const nextFiles = [...files, ...selected].slice(0, MAX_MEDIA_FILES);
-    const nextPreviews = nextFiles.map((file, index) => {
-      if (index < files.length) return previews[index];
-      return URL.createObjectURL(file);
-    });
-
-    setFiles(nextFiles);
-    setPreviews(nextPreviews);
-    event.target.value = '';
+  const addFiles = (list) => {
+    const media = Array.from(list || []).filter((f) => f.type.startsWith('image/') || f.type.startsWith('video/'));
+    if (!media.length) return;
+    setFiles((current) => (story ? media.slice(0, 1) : [...current, ...media].slice(0, limit)));
   };
 
-  const removeFile = (index) => {
-    const removedPreview = previews[index];
-    if (removedPreview?.startsWith('blob:')) URL.revokeObjectURL(removedPreview);
-
-    const nextFiles = files.filter((_, itemIndex) => itemIndex !== index);
-    const nextPreviews = previews.filter((_, itemIndex) => itemIndex !== index);
-    setFiles(nextFiles);
-    setPreviews(nextPreviews);
+  const close = async () => {
+    if (busy) return;
+    if ((files.length || text.trim()) && !(await confirmAction({ title: `Discard this ${story ? 'story' : 'post'}?`, confirmLabel: 'Discard', danger: true }))) return;
+    onDone();
   };
 
-  const handleClose = () => {
-    previews.forEach((preview) => {
-      if (preview?.startsWith('blob:')) URL.revokeObjectURL(preview);
-    });
-    setCaption('');
-    setFiles([]);
-    setPreviews([]);
-    setMention(null);
-    setMentionUsers([]);
-    dispatch(closeCreatePost());
-  };
-
-  const handleCaptionChange = (event) => {
-    const value = event.target.value;
-    const cursor = event.target.selectionStart ?? value.length;
-    const match = value.slice(0, cursor).match(/(^|\s)@([a-zA-Z0-9._]*)$/);
-    setCaption(value);
-    setMention(match ? { query: match[2], start: cursor - match[2].length - 1, end: cursor } : null);
+  const onText = (event) => {
+    const { value, selectionStart } = event.target;
+    setText(value);
+    const match = !story && value.slice(0, selectionStart).match(/(^|\s)@([a-zA-Z0-9._]*)$/);
+    setMention(match ? { query: match[2], start: selectionStart - match[2].length - 1, end: selectionStart } : null);
   };
 
   const insertMention = (user) => {
-    if (!mention) return;
-    const value = `${caption.slice(0, mention.start)}@${user.username} ${caption.slice(mention.end)}`;
-    const cursor = mention.start + user.username.length + 2;
-    setCaption(value);
+    const value = `${text.slice(0, mention.start)}@${user.username} ${text.slice(mention.end)}`;
+    setText(value);
     setMention(null);
-    setMentionUsers([]);
-    requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(cursor, cursor);
-    });
+    textarea.current?.focus();
   };
 
-  const handleSubmit = async () => {
-    if (!caption.trim() && files.length === 0) {
-      dispatch(pushToast('Add a caption or media to post', 'error'));
-      return;
-    }
-
-    if (files.length > MAX_MEDIA_FILES) {
-      dispatch(pushToast(`You can attach up to ${MAX_MEDIA_FILES} media items.`, 'error'));
-      return;
-    }
-
-    setSubmitting(true);
+  const submit = async () => {
+    setBusy(true);
     try {
-      const formData = new FormData();
-      formData.append('caption', caption);
-      files.forEach((file) => formData.append('media', file));
-
-      const { data } = await postsApi.createPost(formData);
-      dispatch(postCreated(data.post));
-      dispatch(pushToast('Posted', 'success'));
-      handleClose();
+      const ready = await Promise.all(files.map((file) => applyFilter(file, filter)));
+      const form = new FormData();
+      if (story) {
+        if (text.trim()) form.append('text', text.trim());
+        if (ready[0]) form.append('media', ready[0]);
+        await storiesApi.create(form);
+        dispatch(storyAdded());
+        dispatch(pushToast('Added to your story', 'success'));
+      } else {
+        form.append('caption', text);
+        if (hasVideo && asReel) form.append('postType', 'reel');
+        ready.forEach((file) => form.append('media', file));
+        const { data } = await postsApi.createPost(form);
+        dispatch(postCreated(data.post));
+        dispatch(pushToast('Your post is live', 'success'));
+        navigate('/feed');
+      }
+      onDone();
     } catch (err) {
-      dispatch(pushToast(err.response?.data?.message || 'Failed to create post', 'error'));
-    } finally {
-      setSubmitting(false);
+      dispatch(pushToast(errorMessage(err, 'Upload failed.'), 'error'));
+      setBusy(false);
     }
   };
+
+  const ready = files.length > 0 || text.trim().length > 0;
+  const footer = (
+    <div className="p-3">
+      <button type="button" onClick={submit} disabled={!ready || busy} className="btn-brand w-full !py-3">
+        {busy ? 'Uploading…' : story ? 'Share to your story' : 'Share'}
+      </button>
+    </div>
+  );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 sm:p-4">
-      <div className="max-h-[calc(100dvh-1.5rem)] w-full max-w-lg overflow-y-auto rounded-2xl border border-ink-line bg-ink-soft sm:max-h-[calc(100dvh-2rem)]">
-        <header className="flex items-center justify-between px-5 py-4 border-b border-ink-line">
-          <h2 className="font-display text-lg">New post</h2>
-          <button onClick={handleClose} className="text-slate-faint hover:text-paper">
-            <X size={20} />
-          </button>
-        </header>
-
-        <div className="p-5 space-y-4">
-          <div className="relative">
-            <textarea
-              ref={textareaRef}
-              value={caption}
-              onChange={handleCaptionChange}
-              onBlur={() => window.setTimeout(() => setMention(null), 150)}
-              placeholder="What's on your mind? Use #hashtags and @mentions"
-              rows={4}
-              className="w-full bg-transparent outline-none placeholder-slate-mute text-[15px] resize-none"
-              aria-autocomplete="list"
-              aria-expanded={Boolean(mention && mentionUsers.length)}
-            />
-            {mention && mentionUsers.length > 0 && (
-              <div className="absolute inset-x-0 top-full z-20 mt-2 overflow-hidden rounded-xl border border-ink-line bg-ink shadow-xl">
-                {mentionUsers.map((user) => (
-                  <button key={user._id} type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => insertMention(user)} className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition hover:bg-ink-soft">
-                    <Avatar src={user.profilePicture?.url} alt={user.username} size="sm" />
-                    <span className="min-w-0"><span className="block truncate text-sm font-semibold">{user.displayName || user.username}</span><span className="block truncate text-xs text-slate-faint">@{user.username}</span></span>
+    <Modal title={story ? 'New story' : 'New post'} onClose={close} footer={footer} className="sm:max-w-lg">
+      <div className="space-y-4 p-4">
+        {previews.length === 0 ? (
+          <label
+            onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files); }}
+            className={`flex cursor-pointer flex-col items-center gap-3 rounded-2xl border-2 border-dashed px-6 py-10 text-center ${dragging ? 'border-coral bg-coral/5' : 'border-ink-line'}`}
+          >
+            <ImagePlus size={44} strokeWidth={1.3} />
+            <span className="text-sm font-semibold">{story ? 'Add a photo or video' : 'Choose photos and videos'}</span>
+            <span className="btn-primary">Select from device</span>
+            <input type="file" accept="image/*,video/*" multiple={!story} className="sr-only" onChange={(e) => { addFiles(e.target.files); e.target.value = ''; }} />
+          </label>
+        ) : (
+          <>
+            <div className="no-scrollbar flex snap-x gap-2 overflow-x-auto">
+              {previews.map((preview, index) => (
+                <div key={preview.url} className={`relative shrink-0 snap-center overflow-hidden rounded-xl bg-black ${previews.length === 1 ? 'w-full' : 'w-3/4'} ${story ? 'aspect-[9/16] max-h-[45dvh]' : 'aspect-[4/5] max-h-[45dvh]'}`}>
+                  {preview.video ? (
+                    <video src={preview.url} controls playsInline className="h-full w-full object-contain" />
+                  ) : (
+                    <img src={preview.url} alt="" style={{ filter }} className="h-full w-full object-contain" />
+                  )}
+                  <button type="button" onClick={() => setFiles((f) => f.filter((_, i) => i !== index))} className="absolute right-2 top-2 rounded-full bg-black/70 p-1.5 text-white" aria-label="Remove">
+                    <X size={14} />
+                  </button>
+                </div>
+              ))}
+              {!story && files.length < limit && (
+                <label className="flex w-24 shrink-0 cursor-pointer items-center justify-center rounded-xl border-2 border-dashed border-ink-line" aria-label="Add more">
+                  <ImagePlus size={26} />
+                  <input type="file" accept="image/*,video/*" multiple className="sr-only" onChange={(e) => { addFiles(e.target.files); e.target.value = ''; }} />
+                </label>
+              )}
+            </div>
+            {canFilter && hasImage && (
+              <div className="no-scrollbar flex gap-2 overflow-x-auto" role="group" aria-label="Filters">
+                {FILTERS.map(([name, value]) => (
+                  <button key={name} type="button" onClick={() => setFilter(value)} className="shrink-0 text-center text-[11px] font-semibold">
+                    <span className={`block h-16 w-16 overflow-hidden rounded-lg ring-2 ${filter === value ? 'ring-coral' : 'ring-transparent'}`}>
+                      <img src={previews.find((p) => !p.video).url} alt="" style={{ filter: value }} className="h-full w-full object-cover" />
+                    </span>
+                    {name}
                   </button>
                 ))}
               </div>
             )}
-          </div>
+          </>
+        )}
 
-          {previews.length > 0 && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs text-slate-faint">
-                <span>{previews.length} selected</span>
-                <span>Up to {MAX_MEDIA_FILES}</span>
-              </div>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                {previews.map((src, i) => (
-                  <div key={`${src}-${i}`} className="relative aspect-[4/5] overflow-hidden rounded-lg border border-ink-line bg-ink-soft">
-                    <img src={src} alt="" className="h-full w-full object-cover" />
-                    <button
-                      type="button"
-                      onClick={() => removeFile(i)}
-                      className="absolute right-2 top-2 inline-flex h-7 w-7 items-center justify-center rounded-full bg-ink text-paper shadow-lg"
-                      aria-label="Remove selected media"
-                    >
-                      <X size={14} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <label className="flex items-center gap-2 text-slate-faint hover:text-paper cursor-pointer text-sm font-medium">
-            <ImageIcon size={18} />
-            Add photos or video
-            <input type="file" accept="image/*,video/*,audio/*,.pdf,.txt,.doc,.docx,.xls,.xlsx,.ppt,.pptx" multiple hidden onChange={handleFiles} />
-          </label>
+        <div className="flex gap-3">
+          <Avatar src={me?.profilePicture?.url} alt={me?.username} size="sm" />
+          <textarea
+            ref={textarea}
+            value={text}
+            onChange={onText}
+            rows={story ? 2 : 4}
+            maxLength={story ? 280 : 2200}
+            placeholder={story ? 'Add text to your story…' : 'Write a caption… use #hashtags and @mentions'}
+            className="min-w-0 flex-1 resize-none bg-transparent text-sm outline-none placeholder:text-slate-mute"
+          />
         </div>
-
-        <footer className="px-5 py-4 border-t border-ink-line flex justify-end">
-          <button
-            type="button"
-            onClick={handleSubmit}
-            disabled={submitting}
-            className="bg-coral text-ink font-semibold px-5 py-2 rounded-xl hover:bg-coral-dim disabled:opacity-50 transition-colors"
-          >
-            {submitting ? 'Posting...' : 'Share'}
-          </button>
-        </footer>
+        {mention && suggestions.length > 0 && (
+          <div className="overflow-hidden rounded-xl border border-ink-line">
+            {suggestions.map((user) => (
+              <button key={user._id} type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => insertMention(user)} className="flex w-full items-center gap-3 px-3 py-2 text-left hover:bg-ink-soft">
+                <Avatar src={user.profilePicture?.url} alt={user.username} size="sm" />
+                <span className="text-sm font-semibold">{user.username}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        {!story && hasVideo && (
+          <div className="flex items-center justify-between border-t border-ink-line pt-3 text-sm font-semibold">
+            Also share as a reel
+            <Switch checked={asReel} onChange={setAsReel} label="Share as a reel" />
+          </div>
+        )}
       </div>
-    </div>
+    </Modal>
   );
 }

@@ -1,5 +1,4 @@
 const crypto = require('crypto');
-const bcrypt = require('bcryptjs');
 const User = require('../models/User');
 const ApiError = require('../utils/ApiError');
 const catchAsync = require('../utils/catchAsync');
@@ -11,14 +10,18 @@ const {
   clearAuthCookies,
   msFromExpiryString,
 } = require('../utils/tokens');
-const { sendVerificationEmail } = require('../utils/email');
+const { sendEmail, sendVerificationEmail, layout, emailAvailable } = require('../utils/email');
+const codes = require('../utils/emailCodes');
+const { verifyGoogleCredential, isGoogleEnabled, googleClientId, emailCandidates } = require('../utils/google');
+const { getVapidKeys } = require('../utils/push');
 
 const MAX_LOGIN_ATTEMPTS = 5;
 const LOCK_TIME = 15 * 60 * 1000; // 15 minutes
+const MIN_AGE = 13;
 
-function normalizeRecoveryAnswer(value) {
-  return String(value || '').trim().toLocaleLowerCase();
-}
+// Fields hidden by default that a session response or update needs. Selecting
+// refreshTokens.token matters: saving the array without it wipes other devices.
+const SESSION_FIELDS = '+password +loginAttempts +lockUntil +googleId +googleEmail +refreshTokens.token';
 
 function ageFromBirthday(birthday) {
   const today = new Date();
@@ -30,31 +33,42 @@ function ageFromBirthday(birthday) {
   return age;
 }
 
-function sameBirthday(left, right) {
-  return new Date(left).toISOString().slice(0, 10) === new Date(right).toISOString().slice(0, 10);
+// Private details are only included in responses for the signed-in account.
+async function toAuthenticatedUser(user) {
+  const account = await User.findById(user._id).select('+googleId +googleEmail');
+  return {
+    ...account.toPublicProfile(),
+    email: account.email,
+    googleLinked: Boolean(account.googleId),
+    googleEmail: account.googleEmail || '',
+    followRequestCount: account.followRequests?.length || 0,
+  };
 }
 
-// Email is private, so only include it in responses for the authenticated account.
-function toAuthenticatedUser(user) {
-  return { ...user.toPublicProfile(), email: user.email };
-}
-
-async function issueSession(user, req, res, statusCode) {
+async function issueSession(user, req, res, statusCode, extra = {}) {
   const accessToken = generateAccessToken(user._id, user.role);
   const refreshToken = generateRefreshToken(user._id);
 
-  user.refreshTokens = user.refreshTokens || [];
-  // Prune expired tokens
-  user.refreshTokens = user.refreshTokens.filter((rt) => rt.expiresAt > new Date());
-  user.refreshTokens.push({
-    token: refreshToken,
-    device: req.headers['user-agent'] || 'unknown',
-    createdAt: new Date(),
-    expiresAt: new Date(Date.now() + msFromExpiryString(process.env.JWT_REFRESH_EXPIRES)),
-  });
-  user.isOnline = true;
-  user.lastActive = new Date();
-  await user.save({ validateBeforeSave: false });
+  const now = new Date();
+  await User.updateOne({ _id: user._id }, { $pull: { refreshTokens: { expiresAt: { $lte: now } } } });
+  await User.updateOne(
+    { _id: user._id },
+    {
+      $push: {
+        refreshTokens: {
+          $each: [{
+            token: refreshToken,
+            device: req.headers['user-agent'] || 'unknown',
+            createdAt: now,
+            expiresAt: new Date(now.getTime() + msFromExpiryString(process.env.JWT_REFRESH_EXPIRES)),
+          }],
+          $slice: -20,
+        },
+      },
+      $set: { isOnline: true, lastActive: now, loginAttempts: 0 },
+      $unset: { lockUntil: 1 },
+    }
+  );
 
   setAuthCookies(res, accessToken, refreshToken);
 
@@ -62,43 +76,115 @@ async function issueSession(user, req, res, statusCode) {
     success: true,
     accessToken,
     refreshToken,
-    user: toAuthenticatedUser(user),
+    user: await toAuthenticatedUser(user),
+    ...extra,
   });
 }
 
+const trust = (user, req) => codes.trustDevice(user._id, req.headers['user-agent']);
+
+// ---------------- PUBLIC CONFIG ----------------
+exports.getConfig = catchAsync(async (req, res) => {
+  const { publicKey } = await getVapidKeys();
+  res.status(200).json({
+    success: true,
+    googleClientId: googleClientId(),
+    vapidPublicKey: publicKey,
+    emailCodes: emailAvailable(),
+  });
+});
+
+// ---------------- SIGN-UP: confirm the Google account first ----------------
+exports.signupCode = catchAsync(async (req, res, next) => {
+  const google = await verifyGoogleCredential(req.body.credential);
+  const taken = await User.exists({
+    $or: [{ googleId: google.googleId }, { email: { $in: emailCandidates(google.email) } }],
+  });
+  if (taken) return next(new ApiError(409, 'An account already uses this email. Log in or reset your password instead.'));
+
+  const challenge = await codes.sendCode({ purpose: 'signup', email: google.email, googleSub: google.googleId });
+  res.status(200).json({ success: true, ...challenge });
+});
+
+exports.signupVerify = catchAsync(async (req, res) => {
+  const doc = await codes.checkCode({ challengeId: req.body.challengeId, code: req.body.code, purpose: 'signup' });
+  res.status(200).json({ success: true, signupToken: await codes.issueProof(doc), email: doc.email });
+});
+
 // ---------------- REGISTER ----------------
 exports.register = catchAsync(async (req, res, next) => {
-  const { username, email, password, displayName, birthday, gender, nationality, favoritePet } = req.body;
+  const { username, password, displayName, birthday, gender, nationality, credential, signupToken } = req.body;
 
-  const existing = await User.findOne({ $or: [{ email: email.toLowerCase() }, { username: username.toLowerCase() }] });
+  // When Google is configured, a confirmed Google account is mandatory and its
+  // address becomes the account email.
+  let google = null;
+  let proof = null;
+  if (isGoogleEnabled()) {
+    if (emailAvailable()) {
+      if (!signupToken) return next(new ApiError(400, 'Confirm your Google account with the emailed code first.'));
+      proof = await codes.findProof(signupToken);
+      if (!proof) return next(new ApiError(400, 'Your Google confirmation has expired. Please link Google again.'));
+      // The picture and name are a bonus; an expired credential just means none.
+      const profile = credential ? await verifyGoogleCredential(credential).catch(() => null) : null;
+      const same = profile?.googleId === proof.googleSub;
+      google = { googleId: proof.googleSub, email: proof.email, name: same ? profile.name : '', picture: same ? profile.picture : '' };
+    } else {
+      if (!credential) return next(new ApiError(400, 'Link your Google account to create an account.'));
+      google = await verifyGoogleCredential(credential);
+    }
+  }
+
+  const email = google ? google.email : String(req.body.email || '').trim().toLowerCase();
+  if (!/^\S+@\S+\.\S+$/.test(email)) return next(new ApiError(400, 'Valid email required.'));
+
+  const existing = await User.findOne({
+    $or: [
+      { email: { $in: emailCandidates(email) } },
+      { username: username.toLowerCase() },
+      ...(google ? [{ googleId: google.googleId }] : []),
+    ],
+  });
   if (existing) {
-    return next(new ApiError(409, 'Email or username is already registered.'));
+    const message = existing.username === username.toLowerCase()
+      ? 'That username is taken.'
+      : 'An account already uses this email. Log in or reset your password instead.';
+    return next(new ApiError(409, message));
   }
 
   const age = ageFromBirthday(birthday);
-  if (age < 1 || age > 120) return next(new ApiError(400, 'Enter a valid birth date.'));
+  if (age < MIN_AGE || age > 120) return next(new ApiError(400, `You must be at least ${MIN_AGE} years old to join.`));
 
   const user = await User.create({
     username: username.toLowerCase(),
-    email: email.toLowerCase(),
+    email,
     password,
-    displayName: displayName || username,
+    displayName: displayName || google?.name?.slice(0, 50) || username,
     birthday: new Date(birthday),
     gender,
-    nationality: nationality.trim(),
-    recoveryPetHash: await bcrypt.hash(normalizeRecoveryAnswer(favoritePet), 12),
+    nationality: String(nationality || '').trim(),
+    ...(google
+      ? {
+          googleId: google.googleId,
+          googleEmail: google.email,
+          isEmailVerified: true,
+          profilePicture: { url: google.picture, publicId: '' },
+        }
+      : {}),
   });
 
-  await issueSession(user, req, res, 201);
+  if (proof) await codes.spendProof(proof);
+  // This browser just proved the Google account, so it needs no code next time.
+  await issueSession(user, req, res, 201, google ? { trustedDevice: await trust(user, req) } : {});
 });
 
 // ---------------- LOGIN ----------------
 exports.login = catchAsync(async (req, res, next) => {
-  const { identifier, password, rememberMe } = req.body; // identifier = email or username
+  const identifier = String(req.body.identifier).trim().toLowerCase();
+  const { password, trustedDevices } = req.body;
 
   const user = await User.findOne({
-    $or: [{ email: identifier.toLowerCase() }, { username: identifier.toLowerCase() }],
-  }).select('+password +loginAttempts +lockUntil');
+    $or: [{ email: { $in: emailCandidates(identifier) } }, { username: identifier }],
+  }).select(SESSION_FIELDS);
 
   if (!user) return next(new ApiError(401, 'Invalid credentials.'));
 
@@ -110,37 +196,143 @@ exports.login = catchAsync(async (req, res, next) => {
 
   const isMatch = await user.comparePassword(password);
   if (!isMatch) {
-    user.loginAttempts = (user.loginAttempts || 0) + 1;
-    if (user.loginAttempts >= MAX_LOGIN_ATTEMPTS) {
-      user.lockUntil = new Date(Date.now() + LOCK_TIME);
-    }
-    await user.save({ validateBeforeSave: false });
+    const attempts = (user.loginAttempts || 0) + 1;
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { loginAttempts: attempts, ...(attempts >= MAX_LOGIN_ATTEMPTS ? { lockUntil: new Date(Date.now() + LOCK_TIME) } : {}) } }
+    );
     return next(new ApiError(401, 'Invalid credentials.'));
   }
 
-  user.loginAttempts = 0;
-  user.lockUntil = undefined;
-
-  // "Remember me" extends refresh token lifetime for this session by
-  // simply keeping the default long expiry vs a short one if unchecked.
-  if (!rememberMe) {
-    // Still issue a normal refresh token but mark short session via device tag;
-    // full session-length differentiation is handled client-side by not
-    // persisting the refresh token in localStorage when rememberMe is false.
+  // A linked account on a browser it hasn't used before confirms with a code.
+  if (user.googleId && emailAvailable() && !(await codes.isTrustedDevice(user._id, trustedDevices))) {
+    await User.updateOne({ _id: user._id }, { $set: { loginAttempts: 0 }, $unset: { lockUntil: 1 } });
+    const challenge = await codes.sendCode({ purpose: 'login', userId: user._id, email: user.googleEmail || user.email });
+    return res.status(200).json({ success: true, ...challenge });
   }
 
   await issueSession(user, req, res, 200);
 });
 
-// ---------------- LOGOUT ----------------
-exports.logout = catchAsync(async (req, res, next) => {
-  const refreshToken = req.cookies?.refreshToken || req.body.refreshToken;
-  if (refreshToken && req.user) {
-    req.user.refreshTokens = req.user.refreshTokens.filter((rt) => rt.token !== refreshToken);
-    req.user.isOnline = false;
-    req.user.lastActive = new Date();
-    await req.user.save({ validateBeforeSave: false });
+exports.verifyLoginCode = catchAsync(async (req, res, next) => {
+  const doc = await codes.checkCode({ challengeId: req.body.challengeId, code: req.body.code, purpose: 'login' });
+  const user = await User.findById(doc.userId).select(SESSION_FIELDS);
+  if (!user) return next(new ApiError(401, 'Invalid credentials.'));
+  if (user.isBanned) return next(new ApiError(403, 'This account has been banned.'));
+  await issueSession(user, req, res, 200, { trustedDevice: await trust(user, req) });
+});
+
+// ---------------- CONTINUE WITH GOOGLE ----------------
+exports.googleLogin = catchAsync(async (req, res, next) => {
+  const google = await verifyGoogleCredential(req.body.credential);
+
+  const user = await User.findOne({ googleId: google.googleId }).select(SESSION_FIELDS);
+  if (!user) {
+    if (await User.exists({ email: { $in: emailCandidates(google.email) } })) {
+      return next(new ApiError(409, 'An account uses this email but is not linked to Google yet. Log in with your password and link it in Settings, or use "Forgot password".'));
+    }
+    return res.status(200).json({ success: true, needsSignup: true, profile: { email: google.email, name: google.name } });
   }
+  if (user.isBanned) return next(new ApiError(403, 'This account has been banned.'));
+  if (user.googleEmail !== google.email) {
+    await User.updateOne({ _id: user._id }, { $set: { googleEmail: google.email } });
+  }
+
+  // Every Google sign-in is confirmed with a code, also on a remembered browser.
+  if (emailAvailable()) {
+    const challenge = await codes.sendCode({ purpose: 'login', userId: user._id, email: google.email });
+    return res.status(200).json({ success: true, ...challenge });
+  }
+  await issueSession(user, req, res, 200);
+});
+
+// Sends another code for a request made while signed out.
+exports.resendCode = catchAsync(async (req, res) => {
+  const { challengeId, purpose } = req.body;
+  try {
+    const challenge = await codes.resendCode({ challengeId, purpose });
+    return res.status(200).json({ success: true, ...(purpose === 'password_reset' ? {} : challenge) });
+  } catch (err) {
+    // Unknown reset requests answer like real ones, so addresses can't be probed.
+    if (purpose !== 'password_reset' || err.statusCode !== 400) throw err;
+    return res.status(200).json({ success: true });
+  }
+});
+
+exports.resendMyCode = catchAsync(async (req, res) => {
+  const { challengeId, purpose } = req.body;
+  const challenge = await codes.resendCode({ challengeId, purpose, userId: req.user._id });
+  res.status(200).json({ success: true, ...challenge });
+});
+
+// ---------------- LINK / UNLINK GOOGLE ----------------
+async function checkLinkable(user, googleId) {
+  const account = await User.findById(user._id).select('+googleId');
+  if (account.googleId && account.googleId !== googleId) throw new ApiError(409, 'Unlink your current Google account first.');
+  if (await User.exists({ googleId, _id: { $ne: user._id } })) {
+    throw new ApiError(409, 'That Google account is already linked to another nearbi account.');
+  }
+}
+
+async function saveLink(user, googleId, googleEmail) {
+  const sameMailbox = emailCandidates(googleEmail).includes(user.email);
+  await User.updateOne(
+    { _id: user._id },
+    { $set: { googleId, googleEmail, ...(sameMailbox ? { isEmailVerified: true } : {}) } }
+  );
+}
+
+exports.linkGoogle = catchAsync(async (req, res) => {
+  const google = await verifyGoogleCredential(req.body.credential);
+  await checkLinkable(req.user, google.googleId);
+
+  if (emailAvailable()) {
+    const challenge = await codes.sendCode({ purpose: 'google_link', userId: req.user._id, email: google.email, googleSub: google.googleId });
+    return res.status(200).json({ success: true, ...challenge });
+  }
+  await saveLink(req.user, google.googleId, google.email);
+  res.status(200).json({ success: true, message: 'Google account linked.', user: await toAuthenticatedUser(req.user) });
+});
+
+exports.verifyLinkGoogle = catchAsync(async (req, res) => {
+  const doc = await codes.checkCode({ challengeId: req.body.challengeId, code: req.body.code, purpose: 'google_link', userId: req.user._id });
+  await checkLinkable(req.user, doc.googleSub);
+  await saveLink(req.user, doc.googleSub, doc.email);
+  res.status(200).json({
+    success: true,
+    message: 'Google account linked.',
+    user: await toAuthenticatedUser(req.user),
+    trustedDevice: await trust(req.user, req),
+  });
+});
+
+exports.unlinkGoogle = catchAsync(async (req, res, next) => {
+  const user = await User.findById(req.user._id).select('+password +googleEmail');
+  if (!(await user.comparePassword(String(req.body.password || '')))) {
+    return next(new ApiError(400, 'Password is incorrect.'));
+  }
+  await User.updateOne({ _id: user._id }, { $unset: { googleId: 1, googleEmail: 1 } });
+  await codes.forgetDevices(user._id);
+
+  // Tell the old address, in case this wasn't the owner.
+  if (user.googleEmail) {
+    const text = `This Google account was unlinked from the nearbi account @${user.username}. If you didn't do this, change your password.`;
+    sendEmail({ to: user.googleEmail, subject: 'Google account unlinked from nearbi', text, html: layout({ heading: 'Google account unlinked', intro: text }) })
+      .catch((err) => console.warn('Unlink notice not sent:', err.message));
+  }
+  res.status(200).json({ success: true, message: 'Google account unlinked.', user: await toAuthenticatedUser(user) });
+});
+
+// ---------------- LOGOUT ----------------
+exports.logout = catchAsync(async (req, res) => {
+  const refreshToken = req.cookies?.refreshToken || req.body.refreshToken;
+  await User.updateOne(
+    { _id: req.user._id },
+    {
+      $set: { isOnline: false, lastActive: new Date() },
+      ...(refreshToken ? { $pull: { refreshTokens: { token: refreshToken } } } : {}),
+    }
+  );
   clearAuthCookies(res);
   res.status(200).json({ success: true, message: 'Logged out successfully.' });
 });
@@ -157,102 +349,103 @@ exports.refresh = catchAsync(async (req, res, next) => {
     return next(new ApiError(401, 'Invalid or expired refresh token. Please log in again.'));
   }
 
-  const user = await User.findById(decoded.id).select('+refreshTokens.token');
+  const user = await User.findById(decoded.id).select(SESSION_FIELDS);
   if (!user) return next(new ApiError(401, 'User no longer exists.'));
 
-  const storedToken = user.refreshTokens.find((rt) => rt.token === refreshToken);
-  if (!storedToken) {
+  // Rotate: remove the old token atomically, then issue a new one.
+  const removed = await User.updateOne(
+    { _id: user._id, 'refreshTokens.token': refreshToken },
+    { $pull: { refreshTokens: { token: refreshToken } } }
+  );
+  if (!removed.modifiedCount) {
     // Possible token reuse/theft - invalidate all sessions as a precaution.
-    user.refreshTokens = [];
-    await user.save({ validateBeforeSave: false });
+    await User.updateOne({ _id: user._id }, { $set: { refreshTokens: [] } });
     return next(new ApiError(401, 'Refresh token not recognized. Please log in again.'));
   }
-
-  // Rotate: remove old, issue new
-  user.refreshTokens = user.refreshTokens.filter((rt) => rt.token !== refreshToken);
-  await user.save({ validateBeforeSave: false });
 
   await issueSession(user, req, res, 200);
 });
 
-// ---------------- FORGOT PASSWORD ----------------
-exports.lookupAccount = catchAsync(async (req, res) => {
-  const { identifier } = req.body;
-  const normalizedIdentifier = identifier.toLowerCase();
-  const user = await User.findOne({
-    $or: [{ email: normalizedIdentifier }, { username: normalizedIdentifier }],
-  }).select('username displayName profilePicture.url');
+// ---------------- FORGOT PASSWORD: a code to the linked Gmail ----------------
+exports.forgotPassword = catchAsync(async (req, res, next) => {
+  if (!emailAvailable()) return next(new ApiError(503, 'Password recovery needs email, which is not set up yet.'));
+  const email = String(req.body.email).trim().toLowerCase();
 
-  return res.status(200).json({
-    success: true,
-    account: user
-      ? {
-          username: user.username,
-          displayName: user.displayName,
-          profilePicture: user.profilePicture?.url || '',
-        }
-      : null,
-  });
+  const user = (await User.findOne({ googleEmail: email }))
+    // Older accounts that never linked Google: a code to their own mailbox is proof.
+    || (await User.findOne({ email: { $in: emailCandidates(email) }, googleId: { $exists: false } }));
+
+  // The same answer either way, so this can't be used to find who has an account.
+  if (!user || user.isBanned) {
+    return res.status(200).json({
+      success: true,
+      verificationRequired: true,
+      challengeId: crypto.randomBytes(32).toString('base64url'),
+      email: codes.maskEmail(email),
+    });
+  }
+  const challenge = await codes.sendCode({ purpose: 'password_reset', userId: user._id, email });
+  res.status(200).json({ success: true, ...challenge });
 });
 
-exports.forgotPassword = catchAsync(async (req, res, next) => {
-  const { identifier, birthday, favoritePet } = req.body;
-  const normalizedIdentifier = identifier.toLowerCase();
-  const user = await User.findOne({
-    $or: [{ email: normalizedIdentifier }, { username: normalizedIdentifier }],
-  }).select('+recoveryPetHash');
-
-  const recoveryMatches = user
-    && user.recoveryPetHash
-    && sameBirthday(user.birthday, birthday)
-    && await bcrypt.compare(normalizeRecoveryAnswer(favoritePet), user.recoveryPetHash);
-
-  if (!recoveryMatches) {
-    return next(new ApiError(400, 'We could not verify those account recovery details.'));
-  }
+exports.forgotPasswordVerify = catchAsync(async (req, res, next) => {
+  const doc = await codes.checkCode({ challengeId: req.body.challengeId, code: req.body.code, purpose: 'password_reset', generic: true });
+  const user = await User.findById(doc.userId);
+  if (!user) return next(new ApiError(400, 'That code is incorrect or has expired.'));
 
   const resetToken = user.createPasswordResetToken();
   await user.save({ validateBeforeSave: false });
-
   res.status(200).json({
     success: true,
     resetToken,
-    message: 'Account recovery details confirmed.',
+    account: { username: user.username, displayName: user.displayName, profilePicture: user.profilePicture?.url || '' },
   });
 });
 
 // ---------------- RESET PASSWORD ----------------
 exports.resetPassword = catchAsync(async (req, res, next) => {
   const { token, newPassword } = req.body;
-  const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
+  const hashedToken = crypto.createHash('sha256').update(String(token)).digest('hex');
 
   const user = await User.findOne({
     passwordResetToken: hashedToken,
     passwordResetExpires: { $gt: Date.now() },
   }).select('+password');
 
-  if (!user) return next(new ApiError(400, 'Token is invalid or has expired.'));
+  if (!user) return next(new ApiError(400, 'This reset session has expired. Start again.'));
 
   user.password = newPassword;
   user.passwordResetToken = undefined;
   user.passwordResetExpires = undefined;
-  user.refreshTokens = []; // invalidate all existing sessions
-  await user.save();
+  user.lockUntil = undefined;
+  user.loginAttempts = 0;
+  await user.save({ validateBeforeSave: false });
+  await User.updateOne({ _id: user._id }, { $set: { refreshTokens: [] } }); // sign out everywhere
+  await codes.forgetDevices(user._id);
 
   res.status(200).json({ success: true, message: 'Password reset successfully. Please log in again.' });
 });
 
 // ---------------- CHANGE PASSWORD (logged in) ----------------
 exports.changePassword = catchAsync(async (req, res, next) => {
-  const { currentPassword, newPassword } = req.body;
-  const user = await User.findById(req.user._id).select('+password');
+  const { currentPassword, newPassword, challengeId, code } = req.body;
+  const user = await User.findById(req.user._id).select('+password +googleId +googleEmail');
 
   const isMatch = await user.comparePassword(currentPassword);
-  if (!isMatch) return next(new ApiError(401, 'Current password is incorrect.'));
+  if (!isMatch) return next(new ApiError(400, 'Current password is incorrect.'));
+
+  if (user.googleId && emailAvailable()) {
+    if (!challengeId) {
+      const challenge = await codes.sendCode({ purpose: 'password_change', userId: user._id, email: user.googleEmail || user.email });
+      return res.status(200).json({ success: true, ...challenge });
+    }
+    await codes.checkCode({ challengeId, code, purpose: 'password_change', userId: user._id });
+  }
 
   user.password = newPassword;
-  user.refreshTokens = []; // force re-login on all devices
-  await user.save();
+  await user.save({ validateBeforeSave: false });
+  await User.updateOne({ _id: user._id }, { $set: { refreshTokens: [] } }); // force re-login on all devices
+  await codes.forgetDevices(user._id);
 
   clearAuthCookies(res);
   res.status(200).json({ success: true, message: 'Password changed. Please log in again.' });
@@ -261,7 +454,7 @@ exports.changePassword = catchAsync(async (req, res, next) => {
 // ---------------- VERIFY EMAIL ----------------
 exports.verifyEmail = catchAsync(async (req, res, next) => {
   const { token } = req.body;
-  const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
+  const hashedToken = crypto.createHash('sha256').update(String(token)).digest('hex');
 
   const user = await User.findOne({
     emailVerificationToken: hashedToken,
@@ -295,7 +488,7 @@ exports.resendVerification = catchAsync(async (req, res, next) => {
     user.emailVerificationToken = previousToken;
     user.emailVerificationExpires = previousExpiry;
     await user.save({ validateBeforeSave: false });
-    console.error('Failed to resend verification email:', err);
+    console.error('Failed to resend verification email:', err.message);
     return next(new ApiError(500, 'Could not send verification email. Please try again later.'));
   }
 
@@ -304,5 +497,7 @@ exports.resendVerification = catchAsync(async (req, res, next) => {
 
 // ---------------- ME ----------------
 exports.getMe = catchAsync(async (req, res) => {
-  res.status(200).json({ success: true, user: toAuthenticatedUser(req.user) });
+  res.status(200).json({ success: true, user: await toAuthenticatedUser(req.user) });
 });
+
+exports.toAuthenticatedUser = toAuthenticatedUser;

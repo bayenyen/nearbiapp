@@ -4,39 +4,69 @@
 
 @layer base {
   :root {
-    --mobile-nav-height: calc(3.75rem + env(safe-area-inset-bottom));
+    --ink: 255 255 255;
+    --ink-soft: 245 245 247;
+    --ink-line: 224 224 228;
+    --paper: 18 18 22;
+    --coral: 237 50 84;
+    --coral-dim: 214 36 70;
+    --teal: 13 118 110;
+    --teal-bright: 13 128 118;
+    --slate-faint: 100 100 110;
+    --slate-mute: 142 142 150;
+    --mobile-nav-height: calc(3.5rem + env(safe-area-inset-bottom));
+    color-scheme: light;
+  }
+  :root[data-theme='dark'] {
+    --ink: 0 0 0;
+    --ink-soft: 22 22 25;
+    --ink-line: 44 44 49;
+    --paper: 245 245 247;
+    --coral: 255 77 103;
+    --coral-dim: 230 62 88;
+    --teal: 20 148 138;
+    --teal-bright: 45 190 178;
+    --slate-faint: 166 166 176;
+    --slate-mute: 118 118 128;
+    color-scheme: dark;
   }
   html {
-    background-color: #10151b;
-    min-height: 100%;
-    height: 100%;
+    background-color: rgb(var(--ink));
+    -webkit-text-size-adjust: 100%;
   }
   body {
     @apply bg-ink text-paper font-sans antialiased;
-    min-height: 100svh;
     min-height: 100dvh;
     overscroll-behavior-y: none;
-    overflow-x: hidden;
-  }
-  #root {
-    min-height: 100svh;
-    min-height: 100dvh;
-    width: 100%;
+    -webkit-tap-highlight-color: transparent;
   }
   ::selection {
-    background: rgba(255, 90, 95, 0.35);
+    background: rgb(var(--coral) / 0.3);
   }
   :focus-visible {
-    outline: 2px solid #ff5a5f;
+    outline: 2px solid rgb(var(--coral));
     outline-offset: 2px;
   }
 }
 
-/* One mobile navigation measurement prevents content and overlays from being
-   positioned differently on phones with a home indicator or browser chrome. */
-@media (max-width: 767px) {
-  .mobile-bottom-nav {
-    height: var(--mobile-nav-height);
+@layer components {
+  .field {
+    @apply w-full rounded-xl border border-ink-line bg-ink-soft px-3.5 py-3 text-sm text-paper outline-none transition placeholder:text-slate-mute focus:border-slate-mute;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50;
+  }
+  .btn-primary {
+    @apply btn bg-coral text-white hover:bg-coral-dim;
+  }
+  .btn-secondary {
+    @apply btn bg-ink-soft text-paper ring-1 ring-inset ring-ink-line hover:bg-ink-line/60;
+  }
+  .btn-brand {
+    @apply btn bg-brand text-white shadow-lg shadow-coral/25 hover:brightness-110;
+  }
+  .icon-btn {
+    @apply inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-paper transition hover:bg-ink-soft active:scale-90;
   }
 }
 
@@ -50,23 +80,46 @@
 }
 
 @layer utilities {
-  /* Keep scroll containers visually clean while leaving native scrolling intact. */
-  * {
+  .no-scrollbar {
     -ms-overflow-style: none;
+    scrollbar-width: none;
   }
-  *::-webkit-scrollbar {
+  .no-scrollbar::-webkit-scrollbar {
     display: none;
   }
-  .scrollbar-none::-webkit-scrollbar {
-    display: none;
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom);
   }
-  .scrollbar-none {
-    -ms-overflow-style: none;
+  .safe-top {
+    padding-top: env(safe-area-inset-top);
   }
 }
 
+/* Map markers and popups follow the theme. */
+.leaflet-container {
+  font-family: inherit;
+  background: rgb(var(--ink-soft));
+}
+[data-theme='dark'] .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(0.9);
+}
+.avatar-map-marker {
+  background: transparent;
+  border: 0;
+}
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background: rgb(var(--ink));
+  color: rgb(var(--paper));
+}
+.leaflet-popup-content a {
+  color: rgb(var(--paper));
+}
+
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *,
+  *::before,
+  *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;

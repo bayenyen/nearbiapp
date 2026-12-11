@@ -1,26 +1,33 @@
 import React, { useEffect, useState } from 'react';
-import { useParams } from 'react-router-dom';
-import { postsApi } from '../api/resources';
+import { useNavigate, useParams } from 'react-router-dom';
+import { Lock } from 'lucide-react';
 import PostCard from '../components/PostCard';
+import { EmptyState, PageHeader, PageLoader } from '../components/ui';
+import { postsApi } from '../api/resources';
+import { errorMessage } from '../utils/format';
 
 export default function PostDetailPage() {
   const { postId } = useParams();
-  const [post, setPost] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const navigate = useNavigate();
+  const [state, setState] = useState({ loading: true });
 
   useEffect(() => {
-    postsApi
-      .getPost(postId)
-      .then(({ data }) => setPost(data.post))
-      .finally(() => setLoading(false));
+    setState({ loading: true });
+    postsApi.getPost(postId)
+      .then(({ data }) => setState({ post: data.post }))
+      .catch((err) => setState({ error: errorMessage(err, 'Post not found.') }));
   }, [postId]);
 
-  if (loading) return <div className="max-w-xl mx-auto px-4 py-10 text-slate-mute text-sm">Loading...</div>;
-  if (!post) return <div className="max-w-xl mx-auto px-4 py-10 text-slate-faint text-sm">Post not found.</div>;
-
   return (
-    <div className="max-w-xl mx-auto">
-      <PostCard post={post} />
+    <div className="mx-auto max-w-[470px]">
+      <PageHeader title="Post" back="/feed" />
+      {state.loading ? (
+        <PageLoader />
+      ) : state.post ? (
+        <PostCard post={state.post} onRemoved={() => navigate('/feed', { replace: true })} />
+      ) : (
+        <EmptyState icon={Lock} title="Not available">{state.error}</EmptyState>
+      )}
     </div>
   );
 }

@@ -106,10 +106,10 @@ postSchema.index({ createdAt: -1 });
 postSchema.index({ caption: 'text', hashtags: 'text' });
 
 postSchema.virtual('likesCount').get(function () {
-  return this.likes.length;
+  return this.likes?.length;
 });
 postSchema.virtual('commentsCount').get(function () {
-  return this.comments.length;
+  return this.comments?.length;
 });
 postSchema.set('toJSON', { virtuals: true });
 postSchema.set('toObject', { virtuals: true });

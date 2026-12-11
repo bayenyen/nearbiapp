@@ -1,75 +1,86 @@
 import axios from 'axios';
 
-const configuredUrl = import.meta.env.VITE_API_URL || '/api';
-const baseURL = configuredUrl.endsWith('/api') ? configuredUrl : `${configuredUrl.replace(/\/+$/, '')}/api`;
+const withApiPath = (url) => (url.endsWith('/api') ? url : `${url.replace(/\/+$/, '')}/api`);
+const backendUrl = import.meta.env.VITE_API_URL || '';
+
+// In production, requests stay on the site's own address and Vercel forwards
+// them to Render (see vercel.json). That keeps the login cookie first-party,
+// which iPhones require.
+const baseURL = import.meta.env.PROD || !backendUrl ? '/api' : withApiPath(backendUrl);
+// File uploads go straight to the backend: large videos would run into the
+// forwarding proxy's limits. They authenticate with the bearer token.
+const uploadBaseURL = backendUrl ? withApiPath(backendUrl) : baseURL;
 
 const api = axios.create({
   baseURL,
   withCredentials: true, // send httpOnly cookies (accessToken/refreshToken)
-  timeout: 20000,
+  timeout: 70000, // a sleeping free server needs about a minute to wake
 });
 
-// Attach bearer token if we have one in memory (cookie is the primary
-// mechanism, but keeping this lets the same client work for any client
-// that stores the token itself, e.g. a future mobile wrapper).
 let accessToken = null;
 export function setAccessToken(token) {
   accessToken = token;
 }
 
-api.interceptors.request.use((config) => {
+const expiresSoon = (token) => {
+  try {
+    const { exp } = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+    return exp * 1000 - Date.now() < 60000;
+  } catch {
+    return true;
+  }
+};
+
+// Only one refresh may run at a time: the server treats a reused refresh token as theft.
+let refreshing = null;
+function refreshSession() {
+  if (!refreshing) {
+    refreshing = api
+      .post('/auth/refresh')
+      .then(({ data }) => {
+        setAccessToken(data.accessToken);
+        return data.accessToken;
+      })
+      .catch((error) => {
+        setAccessToken(null);
+        window.dispatchEvent(new CustomEvent('auth:logout'));
+        throw error;
+      })
+      .finally(() => {
+        refreshing = null;
+      });
+  }
+  return refreshing;
+}
+
+api.interceptors.request.use(async (config) => {
+  if (uploadBaseURL !== baseURL && config.data instanceof FormData) {
+    config.baseURL = uploadBaseURL;
+    config.withCredentials = false;
+    // Get a valid token first, so a big file isn't sent twice.
+    if (!accessToken || expiresSoon(accessToken)) await refreshSession();
+  }
   if (accessToken) config.headers.Authorization = `Bearer ${accessToken}`;
   return config;
 });
 
-let isRefreshing = false;
-let queue = [];
-
-function processQueue(error, token = null) {
-  queue.forEach(({ resolve, reject }) => (error ? reject(error) : resolve(token)));
-  queue = [];
-}
+// Signing in or out must not trigger a refresh.
+const NO_REFRESH = ['/auth/login', '/auth/register', '/auth/code/resend', '/auth/logout', '/auth/refresh', '/auth/config', '/auth/google', '/auth/forgot-password', '/auth/reset-password'];
 
 api.interceptors.response.use(
   (res) => res,
   async (error) => {
     const original = error.config;
-    const status = error.response?.status;
+    // Linking Google is an authenticated call, so it may refresh the session.
+    const blocked = NO_REFRESH.some((route) => original?.url?.includes(route))
+      && !original?.url?.includes('/auth/google/');
 
-    // Avoid refresh loops for login / register / logout / refresh routes.
-    const disallowedRefreshRoutes = ['/auth/login', '/auth/register', '/auth/logout', '/auth/refresh'];
-    const isRefreshBlocked = disallowedRefreshRoutes.some((route) => original?.url?.includes(route));
-
-    if (status === 401 && !original._retry && !isRefreshBlocked) {
-      if (isRefreshing) {
-        return new Promise((resolve, reject) => {
-          queue.push({ resolve, reject });
-        }).then((token) => {
-          original.headers.Authorization = `Bearer ${token}`;
-          return api(original);
-        });
-      }
-
-      original._retry = true;
-      isRefreshing = true;
-
-      try {
-        const { data } = await api.post('/auth/refresh');
-        setAccessToken(data.accessToken);
-        processQueue(null, data.accessToken);
-        original.headers.Authorization = `Bearer ${data.accessToken}`;
-        return api(original);
-      } catch (refreshError) {
-        processQueue(refreshError, null);
-        setAccessToken(null);
-        window.dispatchEvent(new CustomEvent('auth:logout'));
-        return Promise.reject(refreshError);
-      } finally {
-        isRefreshing = false;
-      }
+    if (error.response?.status !== 401 || !original || original._retry || blocked) {
+      return Promise.reject(error);
     }
-
-    return Promise.reject(error);
+    original._retry = true;
+    original.headers.Authorization = `Bearer ${await refreshSession()}`;
+    return api(original);
   }
 );
 

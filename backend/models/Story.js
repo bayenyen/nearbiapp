@@ -10,7 +10,8 @@ const storySchema = new mongoose.Schema(
       type: { type: String, enum: ['', 'image', 'video', 'gif'], default: '' },
     },
     viewers: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
-    expiresAt: { type: Date, required: true, index: true },
+    likes: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    expiresAt: { type: Date, required: true },
   },
   { timestamps: true }
 );

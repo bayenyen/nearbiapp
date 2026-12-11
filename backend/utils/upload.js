@@ -10,7 +10,7 @@ const usingCloudinary = !!(
   process.env.CLOUDINARY_API_SECRET
 );
 
-if (!usingCloudinary) {
+if (!usingCloudinary && process.env.NODE_ENV === 'production') {
   throw new Error(
     'Cloudinary is required for media uploads. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.'
   );
@@ -22,13 +22,15 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
-const storage = new CloudinaryStorage({
-  cloudinary,
-  params: {
-    folder: 'social-app',
-    resource_type: 'auto',
-  },
-});
+// Development without Cloudinary keys keeps files in backend/uploads.
+const UPLOAD_DIR = path.join(__dirname, '..', 'uploads');
+const storage = usingCloudinary
+  ? new CloudinaryStorage({ cloudinary, params: { folder: 'social-app', resource_type: 'auto' } })
+  : multer.diskStorage({
+      destination: (req, file, cb) => fs.mkdir(UPLOAD_DIR, { recursive: true }, (err) => cb(err, UPLOAD_DIR)),
+      filename: (req, file, cb) =>
+        cb(null, `${Date.now()}-${Math.round(Math.random() * 1e9)}${path.extname(file.originalname).replace(/[^.\w]/g, '')}`),
+    });
 
 const ALLOWED_MIME = [
   'application/pdf',
@@ -66,8 +68,8 @@ const upload = multer({
 function normalizeUploadedFile(file) {
   const mimeType = file.mimetype.split(';', 1)[0].toLowerCase();
   return {
-    url: file.path,
-    publicId: file.filename,
+    url: usingCloudinary ? file.path : `/uploads/${file.filename}`,
+    publicId: usingCloudinary ? file.filename : '',
     type: mimeType.startsWith('video')
       ? 'video'
       : mimeType.startsWith('audio')

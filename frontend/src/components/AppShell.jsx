@@ -1,247 +1,204 @@
 import React, { useEffect, useState } from 'react';
-import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import {
-  Home,
-  Compass,
-  Search,
-  MessageCircle,
-  Bell,
-  Bookmark,
-  LogOut,
-  Menu,
-  PlusSquare,
-  Radar,
-  Settings,
-  X,
+  Bell, Bookmark, Clapperboard, Heart, Home, LogOut, Menu, MessageCircle, Moon, MapPin,
+  Search, Settings, SquarePlus, Sun,
 } from 'lucide-react';
 import Avatar from './Avatar';
 import Logo from './Logo';
-import SiteFooter from './SiteFooter';
+import PermissionPrompts from './PermissionPrompts';
 import { logoutUser } from '../features/auth/authSlice';
-import { openCreatePost } from '../features/ui/uiSlice';
-import { messagesApi, notificationsApi } from '../api/resources';
+import { openCreate } from '../features/ui/uiSlice';
+import { messagesApi, notificationsApi, usersApi } from '../api/resources';
+import { confirmAction } from '../utils/confirm';
+import { setThemeChoice, useTheme } from '../utils/theme';
+import { geolocationPermission, getPosition } from '../utils/location';
 
-const NAV_ITEMS = [
-  { to: '/feed', icon: Home, label: 'Home', end: true },
-  { to: '/explore', icon: Compass, label: 'Explore' },
-  { to: '/search', icon: Search, label: 'Search' },
-  { to: '/nearby', icon: Radar, label: 'Nearby' },
-  { to: '/messages', icon: MessageCircle, label: 'Messages' },
-  { to: '/notifications', icon: Bell, label: 'Notifications' },
-  { to: '/saved', icon: Bookmark, label: 'Saved' },
-  { to: '/settings', icon: Settings, label: 'Settings' },
-];
+function useBadges(path) {
+  const [badges, setBadges] = useState({ messages: 0, notifications: 0 });
 
-function NavItem({ to, icon: Icon, label, end, soon, badge = 0 }) {
-  return (
-    <NavLink
-      to={to}
-      end={end}
-      className={({ isActive }) =>
-        `relative group flex items-center gap-3 px-3 py-2.5 rounded-xl transition-colors ${
-          isActive ? 'bg-ink-soft text-paper' : 'text-slate-faint hover:text-paper hover:bg-ink-soft/60'
-        }`
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const [m, n] = await Promise.all([messagesApi.getConversations(), notificationsApi.getNotifications()]);
+        if (!active) return;
+        const messages = (m.data.conversations || []).reduce((sum, c) => sum + (c.status === 'inbox' ? c.unread : 0), 0);
+        const notifications = (n.data.notifications || []).filter((item) => !item.read).length;
+        setBadges({ messages, notifications });
+        if (messages + notifications) navigator.setAppBadge?.(messages + notifications)?.catch(() => {});
+        else navigator.clearAppBadge?.()?.catch(() => {});
+      } catch {
+        // Keep the last counts while offline.
       }
-    >
-      <Icon size={20} strokeWidth={1.75} />
-      <span className="font-medium text-[15px] hidden md:inline">{label}</span>
-      {badge > 0 && (
-        <span className="absolute right-3 top-1/2 -translate-y-1/2 rounded-full bg-coral px-2 py-0.5 text-[11px] font-semibold text-ink lg:right-4">
-          {badge}
-        </span>
-      )}
-    </NavLink>
+    };
+    load();
+    const interval = window.setInterval(load, 20000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [path]);
+
+  return badges;
+}
+
+// While the app is open, keeps a sharing user's position fresh so "nearby" stays accurate.
+function useLocationHeartbeat(path) {
+  const onNearby = path === '/nearby';
+  useEffect(() => {
+    if (onNearby) return undefined;
+    const beat = async () => {
+      if (document.visibilityState !== 'visible' || (await geolocationPermission()) !== 'granted') return;
+      try {
+        const { data } = await usersApi.getPrivacy();
+        const settings = data.privacySettings;
+        if (settings.locationSharing === 'hidden' || settings.locationVisibility === 'nobody') return;
+        await usersApi.updateLocation(await getPosition());
+      } catch {
+        // Try again on the next beat.
+      }
+    };
+    beat();
+    const interval = window.setInterval(beat, 3 * 60 * 1000);
+    return () => window.clearInterval(interval);
+  }, [onNearby]);
+}
+
+function Dot({ count, className = '' }) {
+  if (!count) return null;
+  return (
+    <span className={`absolute flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-coral px-1 text-[10px] font-bold text-white ring-2 ring-ink ${className}`}>
+      {count > 9 ? '9+' : count}
+    </span>
   );
 }
+
+const sideLink = 'group flex w-full items-center gap-4 rounded-xl px-3 py-3 text-[15px] transition hover:bg-ink-soft';
 
 export default function AppShell() {
   const dispatch = useDispatch();
   const navigate = useNavigate();
-  const location = useLocation();
+  const { pathname } = useLocation();
   const user = useSelector((s) => s.auth.user);
-  const [messagesCount, setMessagesCount] = useState(0);
-  const [notificationsCount, setNotificationsCount] = useState(0);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const badges = useBadges(pathname);
+  const { dark } = useTheme();
+  const [moreOpen, setMoreOpen] = useState(false);
+  useLocationHeartbeat(pathname);
 
-  const handleLogout = async () => {
-    setMobileMenuOpen(false);
+  useEffect(() => setMoreOpen(false), [pathname]);
+
+  const logout = async () => {
+    setMoreOpen(false);
+    if (!(await confirmAction({ title: 'Log out of nearbi?', confirmLabel: 'Log out', danger: true }))) return;
     await dispatch(logoutUser());
-    navigate('/');
+    navigate('/login');
   };
 
-  const loadBadges = async () => {
-    try {
-      const [messagesRes, notificationsRes] = await Promise.all([
-        messagesApi.getConversations(),
-        notificationsApi.getNotifications(),
-      ]);
-      const conversations = messagesRes.data.conversations || [];
-      const unreadMessages = conversations.reduce((acc, conversation) => acc + (conversation.unread || 0), 0);
-      const notifications = notificationsRes.data.notifications || [];
-      const unreadNotifications = notifications.filter((item) => !item.read).length;
-      setMessagesCount(unreadMessages);
-      setNotificationsCount(unreadNotifications);
-    } catch {
-      setMessagesCount(0);
-      setNotificationsCount(0);
-    }
-  };
-
-  useEffect(() => {
-    loadBadges();
-  }, [location.pathname]);
-
-  useEffect(() => {
-    setMobileMenuOpen(false);
-  }, [location.pathname]);
-
-  const navItems = NAV_ITEMS.map((item) => {
-    if (item.to === '/messages') return { ...item, badge: messagesCount };
-    if (item.to === '/notifications') return { ...item, badge: notificationsCount };
-    return item;
-  });
-
-  const showMobileCreate = ['/feed', '/explore'].includes(location.pathname);
-  const showBurger = location.pathname === '/feed';
-  const isMessagesRoute = location.pathname === '/messages';
-  const mobileNavItems = [navItems[0], navItems[1], navItems[3], navItems[5], navItems[4]];
+  const profilePath = `/profile/${user?.username}`;
+  const links = [
+    { to: '/feed', icon: Home, label: 'Home' },
+    { to: '/explore', icon: Search, label: 'Search' },
+    { to: '/reels', icon: Clapperboard, label: 'Reels' },
+    { to: '/nearby', icon: MapPin, label: 'Nearby' },
+    { to: '/messages', icon: MessageCircle, label: 'Messages', count: badges.messages },
+    { to: '/notifications', icon: Heart, label: 'Notifications', count: badges.notifications },
+  ];
 
   return (
-    <div className="flex min-h-[100svh] bg-ink text-paper md:h-screen md:overflow-hidden">
-      {/* Desktop / tablet sidebar */}
-      <aside className="hidden h-[100dvh] shrink-0 overflow-y-auto border-r border-ink-line px-2 py-4 md:flex md:flex-col md:w-24 lg:w-72 lg:px-5">
-        <div className="mb-4 flex items-center justify-center px-1 lg:mb-6">
-          <Logo size={86} className="lg:w-52" />
-        </div>
-
-        <nav className="flex flex-col gap-1 flex-1">
-          {navItems.map((item) => (
-            <NavItem key={item.to} {...item} />
+    <div className="min-h-[100dvh]">
+      {/* Desktop and tablet sidebar */}
+      <aside className="fixed inset-y-0 left-0 z-40 hidden w-[76px] flex-col border-r border-ink-line bg-ink px-3 py-5 md:flex xl:w-64">
+        <Link to="/feed" className="mb-6 flex h-14 items-center justify-center xl:justify-start">
+          <Logo size={170} className="hidden xl:block" />
+          <img src="/weblogo.png" alt="nearbi" className="h-9 w-9 object-contain xl:hidden" />
+        </Link>
+        <nav className="flex flex-1 flex-col gap-1">
+          {links.map(({ to, icon: Icon, label, count }) => (
+            <NavLink key={to} to={to} title={label} className={({ isActive }) => `${sideLink} ${isActive ? 'font-bold' : ''}`}>
+              {({ isActive }) => (
+                <>
+                  <span className="relative">
+                    <Icon size={24} strokeWidth={isActive ? 2.6 : 1.8} />
+                    <Dot count={count} className="-right-2 -top-2" />
+                  </span>
+                  <span className="hidden xl:inline">{label}</span>
+                </>
+              )}
+            </NavLink>
           ))}
+          <button type="button" title="Create" onClick={() => dispatch(openCreate('menu'))} className={sideLink}>
+            <SquarePlus size={24} strokeWidth={1.8} />
+            <span className="hidden xl:inline">Create</span>
+          </button>
+          <NavLink to={profilePath} title="Profile" className={({ isActive }) => `${sideLink} ${isActive ? 'font-bold' : ''}`}>
+            <Avatar src={user?.profilePicture?.url} alt={user?.username} size="xs" />
+            <span className="hidden xl:inline">Profile</span>
+          </NavLink>
         </nav>
 
-        {showMobileCreate && (
-          <button
-            onClick={() => dispatch(openCreatePost())}
-            className="mt-2 flex items-center justify-center lg:justify-start gap-3 px-3 py-2.5 rounded-xl bg-coral text-ink font-semibold hover:bg-coral-dim transition-colors"
-          >
-            <PlusSquare size={20} strokeWidth={2} />
-            <span className="hidden lg:inline text-[15px]">Create</span>
-          </button>
-        )}
-
-        <div className="mt-6 pt-6 border-t border-ink-line flex flex-col gap-3 px-1">
-          <button
-            onClick={() => navigate(`/profile/${user?.username}`)}
-            className="flex items-center gap-3 flex-1 min-w-0 rounded-xl bg-ink-soft px-3 py-3 text-sm font-medium text-paper transition hover:bg-ink"
-          >
-            <Avatar src={user?.profilePicture?.url} alt={user?.username} size="sm" />
-            <span className="hidden md:block truncate text-sm font-medium">{user?.username}</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="flex items-center justify-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold text-coral transition hover:bg-ink-soft lg:justify-start"
-            aria-label="Log out"
-          >
-            <LogOut size={20} />
-            <span className="hidden lg:inline">Log out</span>
+        <div className="relative">
+          {moreOpen && (
+            <div className="absolute bottom-full left-0 mb-2 w-60 animate-sheet overflow-hidden rounded-2xl border border-ink-line bg-ink p-1.5 shadow-2xl">
+              <Link to="/settings" className={sideLink}><Settings size={20} />Settings</Link>
+              <Link to="/saved" className={sideLink}><Bookmark size={20} />Saved</Link>
+              <button type="button" onClick={() => setThemeChoice(dark ? 'light' : 'dark')} className={sideLink}>
+                {dark ? <Sun size={20} /> : <Moon size={20} />}{dark ? 'Light mode' : 'Dark mode'}
+              </button>
+              <button type="button" onClick={logout} className={`${sideLink} border-t border-ink-line text-coral`}><LogOut size={20} />Log out</button>
+            </div>
+          )}
+          <button type="button" onClick={() => setMoreOpen((v) => !v)} className={sideLink} aria-expanded={moreOpen} aria-label="More">
+            <Menu size={24} />
+            <span className="hidden xl:inline">More</span>
           </button>
         </div>
       </aside>
 
-      {/* Main content */}
-      <main className="flex min-h-[100dvh] min-w-0 flex-1 flex-col overflow-hidden pb-[calc(var(--mobile-nav-height)+1rem)] md:h-screen md:min-h-0 md:pb-0">
-        <div className={`flex-1 min-h-0 ${isMessagesRoute ? 'overflow-hidden' : 'overflow-y-auto'}`}>
-          <Outlet />
-        </div>
-        <SiteFooter className="shrink-0" />
-      </main>
-
-      {/* Mobile floating create button */}
-      {showMobileCreate && (
-        <button
-          onClick={() => dispatch(openCreatePost())}
-          className="fixed bottom-[calc(var(--mobile-nav-height)+1rem)] right-4 z-40 flex h-14 w-14 items-center justify-center rounded-full bg-coral text-ink shadow-lg shadow-coral-glow md:hidden"
-        >
-          <PlusSquare size={24} strokeWidth={2} />
-        </button>
-      )}
-
-      {/* Mobile menu */}
-      {showBurger && (
-        <button
-          type="button"
-          onClick={() => setMobileMenuOpen(true)}
-          className="fixed top-[calc(env(safe-area-inset-top)+26px)] right-3 z-50 p-0 text-paper bg-transparent border-none outline-none shadow-none leading-none md:hidden"
-          aria-label="Open menu"
-          aria-expanded={mobileMenuOpen}
-        >
-          <Menu size={24} />
-        </button>
-      )}
-
-      {mobileMenuOpen && (
-        <div className="fixed inset-0 z-[60] md:hidden" role="dialog" aria-modal="true" aria-label="Navigation menu">
-          <button type="button" className="absolute inset-0 bg-black/60" onClick={() => setMobileMenuOpen(false)} aria-label="Close menu" />
-          <aside className="relative flex h-full w-[min(20rem,85vw)] flex-col border-r border-ink-line bg-ink p-5 shadow-2xl">
-            <div className="mb-6 flex items-center justify-between">
-                <Logo size={176} className="max-w-[calc(100%-3rem)]" />
-              <button type="button" onClick={() => setMobileMenuOpen(false)} className="rounded-xl p-2 text-slate-faint hover:bg-ink-soft hover:text-paper" aria-label="Close menu">
-                <X size={22} />
-              </button>
+      <div className="pb-[var(--mobile-nav-height)] md:pb-0 md:pl-[76px] xl:pl-64">
+        {pathname === '/feed' && (
+          <header className="safe-top sticky top-0 z-30 border-b border-ink-line bg-ink/95 backdrop-blur md:hidden">
+            <div className="flex h-14 items-center gap-1 pl-3 pr-2">
+              <Logo size={116} />
+              <span className="flex-1" />
+              <Link to="/reels" className="icon-btn" aria-label="Reels"><Clapperboard size={23} /></Link>
+              <Link to="/notifications" className="icon-btn relative" aria-label="Notifications">
+                <Bell size={23} />
+                <Dot count={badges.notifications} className="right-0.5 top-0.5" />
+              </Link>
+              <Link to="/messages" className="icon-btn relative" aria-label="Messages">
+                <MessageCircle size={23} />
+                <Dot count={badges.messages} className="right-0.5 top-0.5" />
+              </Link>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                navigate(`/profile/${user?.username}`);
-              }}
-              className="mb-4 flex items-center gap-3 rounded-xl bg-ink-soft px-3 py-3 text-sm font-medium text-paper transition hover:bg-ink"
-            >
-              <Avatar src={user?.profilePicture?.url} alt={user?.username} size="sm" />
-              <span className="truncate">Profile</span>
-            </button>
-            <nav className="space-y-2">
-              {[navItems[0], navItems[1], navItems[2], navItems[3], navItems[4], navItems[7]].map((item) => (
-                <NavLink
-                  key={item.to}
-                  to={item.to}
-                  end={item.end}
-                  className={({ isActive }) => `flex items-center gap-3 rounded-xl px-3 py-3 text-sm font-medium transition-colors ${isActive ? 'bg-ink-soft text-paper' : 'text-slate-faint hover:bg-ink-soft hover:text-paper'}`}
-                >
-                  <item.icon size={20} strokeWidth={1.75} />
-                  {item.label}
-                  {item.badge > 0 && <span className="ml-auto rounded-full bg-coral px-2 py-0.5 text-xs font-semibold text-ink">{item.badge}</span>}
-                </NavLink>
-              ))}
-            </nav>
-            <button type="button" onClick={handleLogout} className="mt-auto flex items-center gap-3 rounded-xl px-3 py-3 text-sm font-semibold text-coral transition-colors hover:bg-ink-soft">
-              <LogOut size={20} />
-              Log out
-            </button>
-          </aside>
-        </div>
-      )}
+          </header>
+        )}
+        <Outlet />
+      </div>
 
-      <nav className="mobile-bottom-nav fixed bottom-0 left-0 right-0 z-40 flex items-center justify-around border-t border-ink-line bg-ink-soft px-2 pb-[env(safe-area-inset-bottom)] pt-2 md:hidden">
-        {mobileNavItems.map((item) => (
-          <NavLink
-            key={item.to}
-            to={item.to}
-            end={item.end}
-            className={({ isActive }) => `relative flex h-11 w-11 items-center justify-center rounded-xl ${isActive ? 'text-coral' : 'text-slate-faint'}`}
-          >
-            <item.icon size={22} strokeWidth={1.75} />
-            {item.badge > 0 && (
-              <span className="absolute right-0 top-0 rounded-full bg-coral px-1.5 text-[11px] font-semibold text-ink">
-                {item.badge > 9 ? '9+' : item.badge}
-              </span>
-            )}
-          </NavLink>
-        ))}
+      <nav className="safe-bottom fixed inset-x-0 bottom-0 z-40 flex h-[var(--mobile-nav-height)] items-center justify-around border-t border-ink-line bg-ink md:hidden">
+        <MobileLink to="/feed" label="Home" icon={Home} />
+        <MobileLink to="/explore" label="Search" icon={Search} />
+        <button type="button" onClick={() => dispatch(openCreate('menu'))} className="flex h-9 w-12 items-center justify-center rounded-xl bg-brand text-white shadow-md" aria-label="Create">
+          <SquarePlus size={22} />
+        </button>
+        <MobileLink to="/nearby" label="Nearby" icon={MapPin} />
+        <NavLink to={profilePath} aria-label="Profile" className="flex h-12 w-14 items-center justify-center">
+          {({ isActive }) => <Avatar src={user?.profilePicture?.url} alt={user?.username} size="xs" className={isActive ? 'rounded-full ring-2 ring-paper' : ''} />}
+        </NavLink>
       </nav>
+
+      <PermissionPrompts />
     </div>
+  );
+}
+
+function MobileLink({ to, label, icon: Icon }) {
+  return (
+    <NavLink to={to} aria-label={label} className="flex h-12 w-14 items-center justify-center">
+      {({ isActive }) => <Icon size={25} strokeWidth={isActive ? 2.8 : 1.8} />}
+    </NavLink>
   );
 }

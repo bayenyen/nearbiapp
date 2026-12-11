@@ -7,6 +7,7 @@ const path = require('path');
 
 const { applyHelmet, applySanitization, apiLimiter } = require('./middleware/security');
 const { errorHandler, notFound } = require('./middleware/errorHandler');
+const ApiError = require('./utils/ApiError');
 
 const authRoutes = require('./routes/authRoutes');
 const userRoutes = require('./routes/userRoutes');
@@ -24,7 +25,7 @@ function createApp() {
 
   const allowedOrigins = (process.env.CLIENT_URL || '')
     .split(',')
-    .map((origin) => origin.trim())
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
     .filter(Boolean);
   // Vercel creates a unique hostname for each preview deployment.  Permit
   // this application's Vercel domains in addition to the configured URL so
@@ -37,7 +38,7 @@ function createApp() {
         if (!origin || allowedOrigins.includes(origin) || isNearbiVercelOrigin(origin)) {
           callback(null, true);
         } else {
-          callback(new Error('CORS origin denied'));
+          callback(new ApiError(403, 'This site is not allowed to use the API. Add its address to CLIENT_URL.'));
         }
       },
       credentials: true,
@@ -55,6 +56,11 @@ function createApp() {
 
   applySanitization(app);
 
+  // Responses are personal, so no proxy or CDN may cache them.
+  app.use('/api', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  });
   app.use('/api', apiLimiter);
 
   // Local-disk fallback uploads are served statically only when Cloudinary

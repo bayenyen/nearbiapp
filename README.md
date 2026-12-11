@@ -2,31 +2,30 @@
 
 A real, working MERN app: **Auth, Users, Posts, Feed** on the backend, with a full React frontend wired to it — Phase 1 of the larger build. This is the base that Messaging, Stories, Notes, Calling, and the Admin Panel will plug into in later phases.
 
-## What's actually working right now
+## Features
 
-**Backend**
-- **Auth**: register, login (email or username), logout, JWT access + refresh tokens (rotated on use, theft-detection on reuse), forgot/reset password, change password, email verification, account lockout after failed attempts, secure httpOnly cookies
-- **Users**: profiles, avatar/cover upload, follow/unfollow, followers/following lists, privacy settings, user search, geo-location update + nearby-users query (2dsphere index)
-- **Posts**: create (multi-image/video), edit, delete, archive, pin, hashtag/mention auto-extraction, tagging, location tagging
-- **Feed**: paginated recent feed, "following only" scope, trending (engagement-scored), like, comment, nested replies, save/bookmark, share counter, report, hide, "not interested"
-- **Security**: Helmet, rate limiting (tighter on auth/upload routes), NoSQL-injection sanitization, XSS sanitization, CORS, bcrypt (cost 12), input validation on every write route
-- **Storage**: Cloudinary if you configure it, otherwise automatic fallback to local disk — no upload feature breaks if you skip Cloudinary
-- **Email**: real SMTP if configured, otherwise verification/reset links are logged to the console so you can still test the full flow with zero email setup
+- **Accounts:** sign-up with a Google account, log in with password or Google, link/unlink Google, password recovery by Gmail
+- **4-digit email codes:** at sign-up, every Google sign-in, password sign-in on a new device, linking Google, changing or recovering a password
+- **Feed:** photo and video posts with filters, double-tap like, comments with replies and likes, save, repost, share to chat, hashtags and mentions
+- **Stories, reels and notes:** story viewer with replies, likes and viewer list; full-screen reels
+- **Profiles:** follow, follow requests for private accounts, posts / reels / reposts / tagged / saved / archive
+- **Messages:** photos, files, voice messages, shared posts, reactions, unsend, requests, block and report
+- **Nearby:** live map with off / approximate / precise sharing and a choice of who can see you
+- **App:** push notifications, installable on phones (PWA), light and dark mode
 
-**Frontend** (React + Vite + Redux Toolkit + TailwindCSS)
-- Full auth flow: login, register, forgot/reset password, session persistence with automatic token refresh
-- Home feed with infinite scroll, like/comment/save/share, create-post modal with real media upload
-- Profile pages (own + others') with follow/unfollow, edit profile, avatar upload
-- Explore (trending), Search (live user search), Saved posts
-- Nearby page: real browser geolocation prompt → real backend nearby-users query with radius filter (1/5/10/50km)
-- Settings: profile, privacy settings, change password
-- Messaging and Notifications are honest "coming soon" screens — no fake/mocked data behind them, since those aren't built on the backend yet
+## Google sign-in setup
 
-Both were built and verified during development: backend was boot-tested against a live MongoDB (register → login → create post → fetch feed) plus a full route-wiring test; frontend was verified with a clean production build (`vite build`, zero errors) and served via `vite preview`.
+1. Open <https://console.cloud.google.com/apis/credentials> and create an **OAuth client ID** of type **Web application**.
+2. Under **Authorized JavaScript origins** add your frontend addresses, for example `https://nearbi.vercel.app` and `http://localhost:5173`.
+3. Set `GOOGLE_CLIENT_ID` on the **backend** (`backend/.env`, or the Render environment) and restart it.
 
-## What's NOT built yet (next phases)
+Until it is set, sign-up works with an email address and no Google button is shown.
 
-Messaging + Socket.IO, Stories, Notes, WebRTC audio/video calling, Explore-page nearby creators, notifications, admin dashboard, and Docker/deployment config. Tell me which one to build next.
+Codes are emailed through Brevo (`BREVO_API_KEY`, `MAIL_FROM`; see [DEPLOY.md](DEPLOY.md)). On your computer without them, each code is printed in the backend terminal.
+
+## Deploying
+
+See [DEPLOY.md](DEPLOY.md) for Render and Vercel.
 
 ## Setup
 
@@ -52,7 +51,7 @@ Sample login after seeding: username `brayn`, password `Password123`.
 
 ### Optional backend config (not required to run)
 - `CLOUDINARY_CLOUD_NAME` / `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` — enables real cloud media storage. Without these, uploads are saved to `backend/uploads/` and served locally.
-- `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS` — enables real emails. Without these, verification/reset links print to your terminal.
+- `BREVO_API_KEY` / `MAIL_FROM` — sends real emails through Brevo. Without these, codes and verification links print to your terminal.
 
 ### Frontend
 
@@ -64,33 +63,4 @@ npm run dev    # starts on http://localhost:5173
 
 The dev server proxies `/api` and `/uploads` to `http://localhost:5000`, so just run the backend alongside it — no frontend `.env` needed.
 
-## API quick reference
-
-| Method | Route | Auth | Purpose |
-|---|---|---|---|
-| POST | `/api/auth/register` | – | Create account |
-| POST | `/api/auth/login` | – | Login (identifier = email or username) |
-| POST | `/api/auth/logout` | ✔ | Logout |
-| POST | `/api/auth/refresh` | – (cookie) | Rotate access token |
-| POST | `/api/auth/forgot-password` | – | Request reset link |
-| POST | `/api/auth/reset-password` | – | Reset with token |
-| POST | `/api/auth/change-password` | ✔ | Change password |
-| GET | `/api/auth/me` | ✔ | Current user |
-| GET | `/api/users/:username` | optional | Public profile |
-| PATCH | `/api/users/me` | ✔ | Update profile |
-| POST | `/api/users/:userId/follow` | ✔ | Follow |
-| GET | `/api/users/nearby?radiusKm=5` | ✔ | Nearby users |
-| POST | `/api/posts` | ✔ | Create post (multipart, field `media`) |
-| GET | `/api/posts/feed?page=1&limit=10` | ✔ | Feed |
-| GET | `/api/posts/trending` | ✔ | Trending posts |
-| POST | `/api/posts/:postId/like` | ✔ | Toggle like |
-| POST | `/api/posts/:postId/comments` | ✔ | Add comment |
-
-Full route list is in `backend/routes/`.
-
-## Known items to revisit
-
-- `multer` is pinned to the 1.x LTS line because `multer-storage-cloudinary` hasn't been verified against multer 2.x yet — worth re-testing when that adapter updates.
-- `xss-clean` is unmaintained upstream; it still works but a maintained replacement should be swapped in eventually.
-- Frontend was verified via production build + preview server, not against a live MongoDB (sandbox couldn't download a Mongo binary) — worth a real end-to-end smoke test on your machine before you rely on it.
-
+The full route list is in `backend/routes/`.

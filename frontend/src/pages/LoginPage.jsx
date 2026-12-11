@@ -1,96 +1,83 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Eye, EyeOff } from 'lucide-react';
+import React, { useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import { Link, useNavigate, useLocation } from 'react-router-dom';
-import AuthLayout from './AuthLayout';
+import { Link, Navigate, useNavigate, useLocation } from 'react-router-dom';
+import AuthLayout, { Divider, FormError } from './AuthLayout';
 import FormInput from '../components/FormInput';
-import { loginUser, clearAuthError } from '../features/auth/authSlice';
+import GoogleButton from '../components/GoogleButton';
+import EmailCodeStep from '../components/EmailCodeStep';
+import { clearAuthError, googleLogin, loginUser, verifyLogin } from '../features/auth/authSlice';
+import { authApi } from '../api/auth';
+import { trustedDevices } from '../utils/trustedDevices';
 
 export default function LoginPage() {
   const dispatch = useDispatch();
   const navigate = useNavigate();
   const location = useLocation();
-  const { status, error } = useSelector((s) => s.auth);
-
+  const { user, status, error } = useSelector((s) => s.auth);
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
-  const [rememberMe, setRememberMe] = useState(true);
-  const [showPassword, setShowPassword] = useState(false);
+  const [challenge, setChallenge] = useState(null); // a code was emailed
 
-  useEffect(() => {
-    dispatch(clearAuthError());
-  }, [dispatch]);
+  const destination = location.state?.from
+    ? `${location.state.from.pathname}${location.state.from.search || ''}`
+    : '/feed';
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    dispatch(clearAuthError());
-    const result = await dispatch(loginUser({ identifier, password, rememberMe }));
-    if (loginUser.fulfilled.match(result)) {
-      navigate(location.state?.from?.pathname || '/feed', { replace: true });
+  if (user) return <Navigate to={destination} replace />;
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    const result = await dispatch(loginUser({ identifier, password, trustedDevices: trustedDevices() }));
+    if (result.payload?.verificationRequired) setChallenge(result.payload);
+  };
+
+  const handleGoogle = async (credential) => {
+    const result = await dispatch(googleLogin(credential));
+    if (!googleLogin.fulfilled.match(result)) return;
+    if (result.payload.verificationRequired) setChallenge(result.payload);
+    if (result.payload.needsSignup) navigate('/register', { state: { credential, profile: result.payload.profile } });
+  };
+
+  const confirmCode = async (code) => {
+    const result = await dispatch(verifyLogin({ challengeId: challenge.challengeId, code }));
+    if (verifyLogin.rejected.match(result)) {
+      dispatch(clearAuthError());
+      throw new Error(result.payload);
     }
   };
 
+  if (challenge) {
+    return (
+      <AuthLayout title="Check your email" subtitle="Confirm it’s really you signing in">
+        <EmailCodeStep
+          email={challenge.email}
+          submitLabel="Log in"
+          onSubmit={confirmCode}
+          onResend={() => authApi.resendCode(challenge.challengeId, 'login')}
+          onBack={() => { setChallenge(null); dispatch(clearAuthError()); }}
+        />
+      </AuthLayout>
+    );
+  }
+
   return (
-    <AuthLayout title="Welcome back" subtitle="Log in to see what's happening close by">
-      <form onSubmit={handleSubmit}>
-        <FormInput
-          label="Email or username"
-          value={identifier}
-          onChange={(e) => setIdentifier(e.target.value)}
-          autoComplete="username"
-          required
-        />
-        <FormInput
-          label="Password"
-          type={showPassword ? 'text' : 'password'}
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          autoComplete="current-password"
-          required
-          trailing={
-            <button
-              type="button"
-              onClick={() => setShowPassword((prev) => !prev)}
-              className="text-slate-faint transition-colors hover:text-paper focus:outline-none focus-visible:text-paper"
-              aria-label={showPassword ? 'Hide password' : 'Show password'}
-            >
-              {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
-            </button>
-          }
-        />
-
-        <div className="flex items-center justify-between mb-6 text-sm">
-          <label className="flex items-center gap-2 text-slate-faint">
-            <input
-              type="checkbox"
-              checked={rememberMe}
-              onChange={(e) => setRememberMe(e.target.checked)}
-              className="accent-coral"
-            />
-            Remember me
-          </label>
-          <Link to="/forgot-password" className="text-teal-bright hover:underline">
-            Forgot password?
-          </Link>
+    <AuthLayout
+      title="Welcome back"
+      subtitle="Log in to see what’s happening close by"
+      footer={<>Don’t have an account? <Link to="/register" className="font-bold text-coral">Sign up</Link></>}
+    >
+      <form onSubmit={handleSubmit} className="space-y-3">
+        <FormInput label="Email or username" value={identifier} onChange={(e) => setIdentifier(e.target.value)} autoComplete="username" autoCapitalize="none" required />
+        <FormInput label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
+        <div className="text-right">
+          <Link to="/forgot-password" className="text-xs font-semibold text-sky-500">Forgot password?</Link>
         </div>
-
-        {error && <p className="text-coral text-sm mb-4 text-center">{error}</p>}
-
-        <button
-          type="submit"
-          disabled={status === 'loading'}
-          className="w-full bg-coral text-ink font-semibold py-2.5 rounded-xl hover:bg-coral-dim disabled:opacity-50 transition-colors"
-        >
-          {status === 'loading' ? 'Logging in...' : 'Log in'}
+        <FormError>{error}</FormError>
+        <button type="submit" disabled={status === 'loading' || !identifier || !password} className="btn-brand w-full !py-3">
+          {status === 'loading' ? 'Logging in…' : 'Log in'}
         </button>
       </form>
-
-      <p className="text-center text-sm text-slate-faint mt-6">
-        New here?{' '}
-        <Link to="/register" className="text-teal-bright hover:underline">
-          Create an account
-        </Link>
-      </p>
+      <Divider />
+      <GoogleButton onCredential={handleGoogle} />
     </AuthLayout>
   );
 }

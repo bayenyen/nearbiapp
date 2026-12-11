@@ -19,8 +19,13 @@ function generateSecret(bytes = 48) {
   return crypto.randomBytes(bytes).toString('hex');
 }
 
+// Hosts like Render pass settings as environment variables and wipe the disk
+// on each deploy, so nothing is written to .env in production.
+const isProduction = () => process.env.NODE_ENV === 'production';
+
 function loadOrCreateEnvFile() {
-  if (!fs.existsSync(ENV_PATH)) {
+  if (process.env.RENDER && !process.env.NODE_ENV) process.env.NODE_ENV = 'production';
+  if (!fs.existsSync(ENV_PATH) && !isProduction()) {
     // No .env yet - create a minimal one. MONGODB_URI must come from
     // a real environment variable (e.g. export MONGODB_URI=... or Docker secret).
     fs.writeFileSync(ENV_PATH, `MONGODB_URI=${process.env.MONGODB_URI || ''}\n`);
@@ -32,7 +37,11 @@ function ensureGenerated(key, generator) {
   if (!process.env[key] || process.env[key].trim() === '') {
     const value = generator();
     process.env[key] = value;
-    appendToEnvFile(key, value);
+    if (isProduction()) {
+      console.warn(`⚠️  ${key} is not set. Using a temporary value: everyone is signed out on each restart.`);
+    } else {
+      appendToEnvFile(key, value);
+    }
     return value;
   }
   return process.env[key];
@@ -66,22 +75,27 @@ function autoConfigure() {
   process.env.NODE_ENV = process.env.NODE_ENV || 'development';
   process.env.JWT_ACCESS_EXPIRES = process.env.JWT_ACCESS_EXPIRES || '15m';
   process.env.JWT_REFRESH_EXPIRES = process.env.JWT_REFRESH_EXPIRES || '30d';
+  if (isProduction() && !process.env.CLIENT_URL) {
+    console.warn('⚠️  CLIENT_URL is not set. Set it to your frontend address, e.g. https://nearbi.vercel.app');
+  }
   process.env.CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
-  process.env.EMAIL_FROM = process.env.EMAIL_FROM || 'bryneborinaga15@gmail.com';
 
   const usingCloudinary = !!(
     process.env.CLOUDINARY_CLOUD_NAME &&
     process.env.CLOUDINARY_API_KEY &&
     process.env.CLOUDINARY_API_SECRET
   );
-  const usingSMTP = !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+  const usingBrevo = !!(process.env.BREVO_API_KEY && process.env.MAIL_FROM);
+  if (isProduction() && !usingBrevo) {
+    console.warn('⚠️  BREVO_API_KEY / MAIL_FROM not set: no sign-in codes are asked for, and password recovery is off.');
+  }
 
   console.log('✅  Auto-config complete');
   console.log(`    Storage: ${usingCloudinary ? 'Cloudinary' : 'Local disk (uploads/)'}`);
-  console.log(`    Backend: ${process.env.BACKEND_URL}`);
-  console.log(`    Email:   ${usingSMTP ? 'SMTP' : 'Console logging (dev mode)'}`);
+  console.log(`    Google:  ${process.env.GOOGLE_CLIENT_ID ? 'Sign-in enabled' : 'Not set up (add GOOGLE_CLIENT_ID)'}`);
+  console.log(`    Email:   ${usingBrevo ? 'Brevo' : isProduction() ? 'Not set up' : 'Printed in this terminal'}`);
 
-  return { usingCloudinary, usingSMTP };
+  return { usingCloudinary, usingBrevo };
 }
 
 module.exports = { autoConfigure };

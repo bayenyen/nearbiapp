@@ -1,136 +1,215 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import { Link, useNavigate } from 'react-router-dom';
-import AuthLayout from './AuthLayout';
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { CheckCircle2 } from 'lucide-react';
+import AuthLayout, { FormError } from './AuthLayout';
 import FormInput from '../components/FormInput';
-import { registerUser, clearAuthError } from '../features/auth/authSlice';
+import GoogleButton from '../components/GoogleButton';
+import EmailCodeStep from '../components/EmailCodeStep';
+import { authApi } from '../api/auth';
+import { errorMessage } from '../utils/format';
+import { Spinner } from '../components/ui';
+import { clearAuthError, registerUser } from '../features/auth/authSlice';
+import { useConfig } from '../utils/config';
 
-const STEP_TITLES = ['Account details', 'Security', 'Personal information', 'Recovery information'];
+const STEPS = ['Verify', 'Account', 'About you'];
+
+// Only used to prefill the form; the server verifies the token itself.
+function readCredential(credential) {
+  try {
+    const base64 = credential.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = decodeURIComponent(Array.from(atob(base64), (c) => `%${c.charCodeAt(0).toString(16).padStart(2, '0')}`).join(''));
+    return JSON.parse(json);
+  } catch {
+    return {};
+  }
+}
+
+const suggestUsername = (email = '') => email.split('@')[0].replace(/[^a-zA-Z0-9._]/g, '').toLowerCase().slice(0, 30);
+
+function calculateAge(value) {
+  const birthday = new Date(`${value}T00:00:00`);
+  const today = new Date();
+  let age = today.getFullYear() - birthday.getFullYear();
+  const hadBirthday = today.getMonth() > birthday.getMonth()
+    || (today.getMonth() === birthday.getMonth() && today.getDate() >= birthday.getDate());
+  if (!hadBirthday) age -= 1;
+  return age;
+}
 
 export default function RegisterPage() {
   const dispatch = useDispatch();
   const navigate = useNavigate();
-  const { status, error } = useSelector((s) => s.auth);
+  const location = useLocation();
+  const { user, status, error } = useSelector((s) => s.auth);
+  const { loading: configLoading, googleClientId, emailCodes, error: configError } = useConfig();
+  const preset = location.state;
 
+  const [credential, setCredential] = useState(preset?.credential || '');
   const [step, setStep] = useState(0);
-  const [form, setForm] = useState({
-    displayName: '', username: '', email: '', password: '', confirmPassword: '', birthday: '', gender: '', nationality: '', favoritePet: '',
-  });
+  const [challenge, setChallenge] = useState(null); // a code was emailed to the Google address
+  const [signupToken, setSignupToken] = useState('');
+  const [sending, setSending] = useState(false);
+  const started = useRef(false);
+  const [agreed, setAgreed] = useState(false);
   const [stepError, setStepError] = useState('');
-  const age = form.birthday ? calculateAge(form.birthday) : '';
+  const [form, setForm] = useState({
+    email: preset?.profile?.email || '',
+    displayName: preset?.profile?.name?.slice(0, 50) || '',
+    username: suggestUsername(preset?.profile?.email),
+    password: '', confirmPassword: '', birthday: '', gender: '', nationality: '',
+  });
 
+  // Arriving from "Continue with Google" on the login page: confirm that account straight away.
   useEffect(() => {
-    dispatch(clearAuthError());
-  }, [dispatch]);
+    if (!configLoading && preset?.credential && !started.current) {
+      started.current = true;
+      confirmGoogle(preset.credential);
+    }
+  }, [configLoading]);
 
+  if (user) return <Navigate to="/feed" replace />;
+
+  const googleRequired = Boolean(googleClientId);
   const update = (field) => (e) => setForm((f) => ({ ...f, [field]: e.target.value }));
 
-  const isStepValid = () => {
+  const goTo = (next) => {
+    setStepError('');
+    dispatch(clearAuthError());
+    setStep(next);
+  };
+
+  async function confirmGoogle(token) {
+    const profile = readCredential(token);
+    setCredential(token);
+    setForm((f) => ({
+      ...f,
+      email: profile.email || f.email,
+      displayName: f.displayName || profile.name?.slice(0, 50) || '',
+      username: f.username || suggestUsername(profile.email),
+    }));
+    setStepError('');
+    if (!emailCodes) return goTo(1);
+
+    setSending(true);
+    try {
+      const { data } = await authApi.signupCode(token);
+      setChallenge(data);
+    } catch (err) {
+      setCredential('');
+      setStepError(errorMessage(err, 'Could not send the code.'));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  const confirmCode = async (code) => {
+    const { data } = await authApi.signupVerify(challenge.challengeId, code);
+    setSignupToken(data.signupToken);
+    setChallenge(null);
+    goTo(1);
+  };
+
+  const confirmed = Boolean(credential) && (!emailCodes || Boolean(signupToken));
+
+  const problem = () => {
     if (step === 0) {
-      return form.username.trim() && form.email.trim();
+      if (googleRequired && !confirmed) return 'Link your Google account to continue.';
+      return /^\S+@\S+\.\S+$/.test(form.email) ? '' : 'Enter a valid email address.';
     }
     if (step === 1) {
-      return form.password.length >= 8 && /\d/.test(form.password) && form.password === form.confirmPassword;
+      if (!/^[a-zA-Z0-9._]{3,30}$/.test(form.username)) return 'Username: 3-30 letters, numbers, dots or underscores.';
+      if (form.password.length < 8 || !/\d/.test(form.password)) return 'Password needs at least 8 characters, including a number.';
+      return form.password === form.confirmPassword ? '' : 'The passwords don’t match.';
     }
-    if (step === 2) {
-      return form.birthday && form.gender && form.nationality.trim();
-    }
-    return form.favoritePet.trim();
+    if (!form.birthday) return 'Enter your birth date.';
+    if (calculateAge(form.birthday) < 13) return 'You must be at least 13 years old to join.';
+    if (!form.gender) return 'Select a gender.';
+    if (form.nationality.trim().length < 2) return 'Enter your nationality.';
+    return agreed ? '' : 'Please confirm your details are correct.';
   };
 
-  const nextStep = (e) => {
-    e.preventDefault();
-    if (!isStepValid()) {
-      setStepError('Please complete all required fields for this step.');
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    const message = problem();
+    if (message) {
+      setStepError(message);
+      return;
+    }
+    if (step < STEPS.length - 1) {
+      goTo(step + 1);
       return;
     }
     setStepError('');
-    setStep((current) => Math.min(current + 1, STEP_TITLES.length - 1));
-  };
-
-  const prevStep = () => {
-    setStepError('');
-    setStep((current) => Math.max(current - 1, 0));
-  };
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    if (step < STEP_TITLES.length - 1) {
-      nextStep(e);
-      return;
-    }
-
-    if (!isStepValid()) {
-      setStepError('Please complete all required fields for this step.');
-      return;
-    }
-
-    dispatch(clearAuthError());
-    const result = await dispatch(registerUser(form));
-    if (registerUser.fulfilled.match(result)) {
-      navigate('/feed', { replace: true });
-    }
+    const { confirmPassword, ...payload } = form;
+    const result = await dispatch(registerUser({ ...payload, credential: credential || undefined, signupToken: signupToken || undefined }));
+    if (registerUser.fulfilled.match(result)) navigate('/feed', { replace: true });
   };
 
   return (
-    <AuthLayout title="Join nearbi" subtitle="Connect with the people actually around you">
-      <form onSubmit={handleSubmit}>
-        <div className="mb-6 rounded-3xl border border-ink-line bg-ink-soft p-5">
-          <p className="text-sm font-semibold uppercase tracking-[0.24em] text-slate-faint">Step {step + 1} of {STEP_TITLES.length}</p>
-          <h2 className="mt-3 text-xl font-semibold text-paper">{STEP_TITLES[step]}</h2>
-        </div>
+    <AuthLayout
+      title="Create your account"
+      subtitle="Connect with the people actually around you"
+      footer={<>Have an account? <Link to="/login" className="font-bold text-coral">Log in</Link></>}
+    >
+      <ol className="mb-6 flex gap-2" aria-label="Progress">
+        {STEPS.map((name, index) => (
+          <li key={name} className="flex-1">
+            <div className={`h-1.5 rounded-full ${index <= step ? 'bg-brand' : 'bg-ink-line'}`} />
+            <p className={`mt-1.5 text-center text-[11px] font-semibold ${index === step ? 'text-paper' : 'text-slate-mute'}`}>{name}</p>
+          </li>
+        ))}
+      </ol>
 
-        <div className="rounded-3xl border border-ink-line bg-ink-soft p-6 space-y-6">
-          {step === 0 && (
-            <div className="space-y-4">
-              <FormInput label="Display name" value={form.displayName} onChange={update('displayName')} />
-              <FormInput
-                label="Username"
-                value={form.username}
-                onChange={update('username')}
-                autoComplete="username"
-                required
-              />
-              <FormInput
-                label="Email"
-                type="email"
-                value={form.email}
-                onChange={update('email')}
-                autoComplete="email"
-                required
-              />
-            </div>
-          )}
+      {configLoading || sending ? (
+        <div className="flex justify-center py-8"><Spinner /></div>
+      ) : challenge ? (
+        <EmailCodeStep
+          email={challenge.email}
+          onSubmit={confirmCode}
+          onResend={() => authApi.resendCode(challenge.challengeId, 'signup')}
+          onBack={() => { setChallenge(null); setCredential(''); }}
+        />
+      ) : (
+        <form onSubmit={handleSubmit} className="space-y-3" noValidate>
+          {step === 0 && (googleRequired ? (
+            <>
+              <p className="text-center text-sm text-slate-faint">
+                First, link your Google account. We use it to confirm it’s really you and to recover your password.
+              </p>
+              {confirmed ? (
+                <>
+                  <LinkedChip email={form.email} />
+                  <button type="submit" className="btn-brand w-full !py-3">Continue</button>
+                </>
+              ) : (
+                <GoogleButton onCredential={confirmGoogle} text="signup_with" />
+              )}
+            </>
+          ) : (
+            <>
+              {!configError && <p className="rounded-xl border border-dashed border-ink-line px-3 py-2.5 text-center text-xs text-slate-faint">Google linking isn’t set up on this server yet, so sign up with your email.</p>}
+              <FormInput label="Email" type="email" value={form.email} onChange={update('email')} autoComplete="email" />
+              <button type="submit" className="btn-brand w-full !py-3">Continue</button>
+            </>
+          ))}
 
           {step === 1 && (
-            <div className="space-y-4">
-              <FormInput
-                label="Password"
-                type="password"
-                value={form.password}
-                onChange={update('password')}
-                autoComplete="new-password"
-                required
-              />
-              <FormInput
-                label="Re-enter password"
-                type="password"
-                value={form.confirmPassword}
-                onChange={update('confirmPassword')}
-                autoComplete="new-password"
-                required
-              />
-              <p className="text-xs text-slate-mute -mt-2 mb-4">At least 8 characters, including a number. Both values must match.</p>
-            </div>
+            <>
+              {credential && <LinkedChip email={form.email} />}
+              <FormInput label="Display name" value={form.displayName} onChange={update('displayName')} maxLength={50} autoComplete="name" />
+              <FormInput label="Username" value={form.username} onChange={update('username')} maxLength={30} autoComplete="username" autoCapitalize="none" />
+              <FormInput label="Password" type="password" value={form.password} onChange={update('password')} autoComplete="new-password" hint="At least 8 characters, including a number." />
+              <FormInput label="Confirm password" type="password" value={form.confirmPassword} onChange={update('confirmPassword')} autoComplete="new-password" />
+            </>
           )}
 
           {step === 2 && (
-            <div className="space-y-4">
-              <FormInput label="Birth date" type="date" value={form.birthday} onChange={update('birthday')} required />
-              <FormInput label="Age" value={age} readOnly placeholder="Calculated from your birth date" />
-              <div className="mb-4">
-                <label className="mb-1.5 block text-sm font-medium text-slate-faint">Gender</label>
-                <select value={form.gender} onChange={update('gender')} required className="w-full rounded-xl border border-ink-line bg-ink-soft px-4 py-2.5 text-[15px] outline-none focus:border-teal-bright">
+            <>
+              <FormInput label="Birth date" type="date" value={form.birthday} onChange={update('birthday')} max={new Date().toISOString().slice(0, 10)} />
+              <div>
+                <label htmlFor="gender" className="mb-1.5 block text-xs font-semibold text-slate-faint">Gender</label>
+                <select id="gender" value={form.gender} onChange={update('gender')} className="field">
                   <option value="" disabled>Select gender</option>
                   <option value="male">Male</option>
                   <option value="female">Female</option>
@@ -138,62 +217,35 @@ export default function RegisterPage() {
                   <option value="prefer_not_to_say">Prefer not to say</option>
                 </select>
               </div>
-              <FormInput label="Nationality" value={form.nationality} onChange={update('nationality')} required />
-            </div>
+              <FormInput label="Nationality" value={form.nationality} onChange={update('nationality')} maxLength={60} />
+              <label className="flex items-start gap-2.5 py-1 text-xs text-slate-faint">
+                <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} className="mt-0.5 h-4 w-4 accent-rose-500" />
+                I confirm these details are correct and I am at least 13 years old.
+              </label>
+            </>
           )}
 
-          {step === 3 && (
-            <div className="space-y-4">
-              <FormInput label="Favorite pet" value={form.favoritePet} onChange={update('favoritePet')} autoComplete="off" required />
-              <p className="text-xs text-slate-faint -mt-2 mb-4">This detail is used for account recovery.</p>
-            </div>
-          )}
+          <FormError>{stepError || error}</FormError>
 
-          {(stepError || error) && (
-            <p className="text-coral text-sm text-center">{stepError || error}</p>
-          )}
-
-          <div className="flex items-center justify-end gap-3">
-            {step > 0 && (
-              <button
-                type="button"
-                onClick={prevStep}
-                className="inline-flex rounded-xl border border-ink-line bg-ink-soft px-5 py-2.5 text-sm font-semibold text-paper transition duration-200 hover:bg-ink/80 sm:max-w-[160px]"
-              >
-                Back
+          {step > 0 && (
+            <div className="flex gap-2">
+              <button type="button" onClick={() => goTo(step - 1)} className="btn-secondary !py-3">Back</button>
+              <button type="submit" disabled={status === 'loading'} className="btn-brand flex-1 !py-3">
+                {step < STEPS.length - 1 ? 'Continue' : status === 'loading' ? 'Creating account…' : 'Create account'}
               </button>
-            )}
-            <button
-              type="submit"
-              disabled={status === 'loading'}
-              className="inline-flex items-center gap-2 text-sm font-semibold text-teal-bright transition duration-200 hover:text-teal-bright/80 disabled:opacity-50"
-            >
-              {step < STEP_TITLES.length - 1
-                ? 'Proceed →'
-                : status === 'loading'
-                ? 'Creating account...'
-                : 'Create account'}
-            </button>
-          </div>
-        </div>
-      </form>
-
-      <p className="text-center text-sm text-slate-faint mt-6">
-        Already have an account?{' '}
-        <Link to="/login" className="text-teal-bright hover:underline">
-          Log in
-        </Link>
-      </p>
+            </div>
+          )}
+        </form>
+      )}
     </AuthLayout>
   );
 }
 
-function calculateAge(value) {
-  const birthday = new Date(`${value}T00:00:00`);
-  const today = new Date();
-  let result = today.getFullYear() - birthday.getFullYear();
-  const hasHadBirthday = today.getMonth() > birthday.getMonth()
-    || (today.getMonth() === birthday.getMonth() && today.getDate() >= birthday.getDate());
-  if (!hasHadBirthday) result -= 1;
-  return result > 0 && result <= 120 ? String(result) : '';
+function LinkedChip({ email }) {
+  return (
+    <p className="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2.5 text-sm">
+      <CheckCircle2 size={18} className="shrink-0 text-emerald-500" />
+      <span className="min-w-0 truncate">Google verified: <strong>{email}</strong></span>
+    </p>
+  );
 }

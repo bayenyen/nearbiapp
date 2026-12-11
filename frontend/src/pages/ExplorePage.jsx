@@ -1,85 +1,70 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Heart } from 'lucide-react';
-import { postsApi } from '../api/resources';
-import { useDispatch } from 'react-redux';
-import { pushToast } from '../features/ui/uiSlice';
-import { toggleLike } from '../features/posts/postsSlice';
+import { Compass, Hash, Search, X } from 'lucide-react';
+import PostGrid from '../components/PostGrid';
+import Suggestions from '../components/Suggestions';
+import UserRow from '../components/UserRow';
+import { EmptyState, PageLoader } from '../components/ui';
+import { postsApi, usersApi } from '../api/resources';
 
 export default function ExplorePage() {
-  const dispatch = useDispatch();
-  const [posts, setPosts] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState('');
+  const [users, setUsers] = useState(null);
+  const [posts, setPosts] = useState(null);
 
   useEffect(() => {
-    postsApi
-      .getTrending()
-      .then(({ data }) => {
-        setPosts(data.posts);
-      })
-      .catch((err) => dispatch(pushToast(err.response?.data?.message || 'Could not load trending posts.', 'error')))
-      .finally(() => setLoading(false));
-  }, [dispatch]);
+    postsApi.getTrending().then(({ data }) => setPosts(data.posts)).catch(() => setPosts([]));
+  }, []);
+
+  const term = query.trim().replace(/^[@#]/, '');
+  const tag = term.replace(/[^\p{L}\p{N}_]/gu, '').toLowerCase();
+
+  useEffect(() => {
+    if (!term) return setUsers(null);
+    let active = true;
+    const timer = setTimeout(() => {
+      usersApi.search(term)
+        .then(({ data }) => active && setUsers(data.users))
+        .catch(() => active && setUsers([]));
+    }, 250);
+    return () => { active = false; clearTimeout(timer); };
+  }, [term]);
 
   return (
-    <div className="max-w-3xl mx-auto px-4 py-6">
-      <header className="sticky top-0 z-10 -mx-4 mb-6 border-b border-ink-line bg-ink/95 px-4 py-4 backdrop-blur"><h1 className="font-display text-2xl">Explore</h1></header>
-
-      {loading ? (
-        <div className="grid grid-cols-2 gap-1 sm:grid-cols-3">
-          {Array.from({ length: 9 }).map((_, i) => (
-            <div key={i} className="aspect-square bg-ink-soft animate-pulse" />
-          ))}
+    <div className="mx-auto max-w-3xl md:py-4">
+      <div className="safe-top sticky top-0 z-20 bg-ink/95 backdrop-blur">
+        <div className="relative p-3 sm:px-1">
+          <Search size={17} className="absolute left-6 top-1/2 -translate-y-1/2 text-slate-mute sm:left-4" />
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search people or #tags" className="field !py-2.5 !pl-10 !pr-10" autoCapitalize="none" />
+          {query && (
+            <button type="button" onClick={() => setQuery('')} className="absolute right-5 top-1/2 -translate-y-1/2 p-1 text-slate-faint sm:right-3" aria-label="Clear search">
+              <X size={16} />
+            </button>
+          )}
         </div>
-      ) : posts.length === 0 ? (
-        <p className="text-slate-faint text-sm">No trending posts yet this week.</p>
+      </div>
+
+      {term ? (
+        <div>
+          {tag && (
+            <Link to={`/tags/${encodeURIComponent(tag)}`} className="flex items-center gap-3 px-4 py-2 hover:bg-ink-soft">
+              <span className="flex h-11 w-11 items-center justify-center rounded-full ring-1 ring-ink-line"><Hash size={20} /></span>
+              <span className="text-sm font-semibold">#{tag}</span>
+            </Link>
+          )}
+          {users === null ? <PageLoader /> : users.length === 0 ? (
+            <p className="py-10 text-center text-sm text-slate-faint">No accounts found.</p>
+          ) : (
+            users.map((user) => <UserRow key={user._id} user={user} subtitle={[user.displayName, `${user.followersCount || 0} followers`].filter(Boolean).join(' · ')} />)
+          )}
+        </div>
+      ) : posts === null ? (
+        <PageLoader />
       ) : (
-        <div className="grid grid-cols-2 gap-1 sm:grid-cols-3">
-          {posts.map((post) => {
-            return (
-              <div key={post._id} className="aspect-square bg-ink-soft overflow-hidden group relative">
-                <Link to={`/post/${post._id}`} className="absolute inset-0 z-0" aria-label={`View post by ${post.author?.username || 'Unknown'}`} />
-                {post.media?.[0] ? (
-                  <img src={post.media[0].url} alt="" className="w-full h-full object-cover pointer-events-none" />
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center p-2 text-xs text-slate-faint text-center pointer-events-none">
-                    {post.caption?.slice(0, 60)}
-                  </div>
-                )}
-
-                {post.media?.length > 1 && (
-                  <div className="absolute right-2 top-2 rounded-full bg-black/70 px-2 py-1 text-[11px] font-semibold text-paper">
-                    {post.media.length}
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={async (event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    const result = await dispatch(toggleLike(post._id));
-                    if (toggleLike.fulfilled.match(result)) {
-                      setPosts((current) =>
-                        current.map((item) =>
-                          item._id === post._id
-                            ? { ...item, likesCount: result.payload.likesCount, _liked: result.payload.liked }
-                            : item
-                        )
-                      );
-                    } else {
-                      dispatch(pushToast('Could not like post.', 'error'));
-                    }
-                  }}
-                  className="absolute bottom-2 left-2 z-20 rounded-full bg-black/45 p-2 text-paper transition hover:bg-black/70 hover:text-coral"
-                  aria-label="React to post"
-                >
-                  <Heart size={16} fill={post._liked ? 'currentColor' : 'none'} strokeWidth={post._liked ? 0 : 1.75} />
-                </button>
-              </div>
-            );
-          })}
-        </div>
+        <>
+          {posts.length ? <PostGrid posts={posts} /> : <EmptyState icon={Compass} title="Nothing trending yet">New posts will show up here.</EmptyState>}
+          <Suggestions limit={8} className="py-5" />
+        </>
       )}
     </div>
   );

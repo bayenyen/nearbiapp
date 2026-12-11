@@ -7,6 +7,7 @@ const { uploadLimiter } = require('../middleware/security');
 const router = express.Router();
 
 router.get('/search', protect, userController.searchUsers);
+router.get('/suggestions', protect, userController.getSuggestions);
 router.get('/mentions', protect, userController.getMentionSuggestions);
 router.get('/nearby', protect, userController.getNearbyUsers);
 
@@ -18,10 +19,14 @@ router.patch('/me/note', protect, userController.updateNote);
 router.patch('/me/location', protect, userController.updateLocation);
 router.post('/me/avatar', protect, uploadLimiter, upload.single('avatar'), userController.uploadAvatar);
 router.post('/me/cover', protect, uploadLimiter, upload.single('cover'), userController.uploadCoverPhoto);
+router.get('/me/follow-requests', protect, userController.getFollowRequests);
+router.post('/me/follow-requests/:userId', protect, userController.acceptFollowRequest);
+router.delete('/me/follow-requests/:userId', protect, userController.declineFollowRequest);
+router.delete('/me/followers/:userId', protect, userController.removeFollower);
 
 router.get('/:username', optionalAuth, userController.getProfile);
-router.get('/:username/followers', userController.getFollowers);
-router.get('/:username/following', userController.getFollowing);
+router.get('/:username/followers', protect, userController.getFollowers);
+router.get('/:username/following', protect, userController.getFollowing);
 
 router.post('/:userId/follow', protect, userController.followUser);
 router.delete('/:userId/follow', protect, userController.unfollowUser);

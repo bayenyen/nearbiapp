@@ -7,6 +7,8 @@ const router = express.Router();
 router.use(protect);
 
 router.get('/conversations', messageController.getConversations);
+router.post('/item/:messageId/like', messageController.toggleMessageLike);
+router.delete('/item/:messageId', messageController.unsendMessage);
 router.patch('/:userId/settings', messageController.updateConnection);
 router.post('/:userId/report', messageController.reportConversation);
 router.get('/:userId', messageController.getConversation);
